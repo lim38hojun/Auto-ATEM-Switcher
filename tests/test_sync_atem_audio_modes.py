@@ -52,6 +52,21 @@ def test_vmix_realtime_position_interpolation_running_vs_paused() -> None:
     interp = adapter.get_interpolated_cam_positions_ms(now_wall=base_wall + 0.120)
     assert abs(interp[1] - 10120.0) < 1.0, f"Running cam failed smooth interpolation: {interp[1]}"
     assert abs(interp[2] - 25000.0) < 0.1, f"Paused cam should freeze, got: {interp[2]}"
+    # Not all paused (Cam 1 is Running) -> Auto-Freeze is False
+    assert adapter.is_all_mapped_videos_paused() is False
+
+    # Now simulate ALL mapped videos Paused -> Auto-Freeze MUST return True!
+    mock_resp.text = xml_data.replace('state="Running"', 'state="Paused"')
+    adapter.poll_state()
+    assert adapter.is_all_mapped_videos_paused() is True
+
+    # Test one-click Play / Restart+Play / Pause across all mapped inputs
+    mock_sess.get.reset_mock()
+    assert adapter.play_all_mapped_inputs(restart=True) is True
+    assert mock_sess.get.call_count == 8  # 4 Restart + 4 Play calls
+    mock_sess.get.reset_mock()
+    assert adapter.pause_all_mapped_inputs() is True
+    assert mock_sess.get.call_count == 4  # 4 Pause calls
 
 
 def test_atem_multiview_live_capture_board_opens_hardware_device() -> None:

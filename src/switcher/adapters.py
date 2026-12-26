@@ -340,6 +340,41 @@ class VMixHTTPAdapter:
 
         return self.get_status()
 
+    def is_all_mapped_videos_paused(self) -> bool:
+        """
+        Returns True when vMix is connected and ALL mapped finite-duration video inputs
+        are currently Paused/Completed (not Running), so AI auto-switching freezes cleanly
+        until the user hits Play in vMix!
+        """
+        if not self.connected or not self.last_cam_states:
+            return False
+        return not any(st.lower() == "running" for st in self.last_cam_states.values())
+
+    def play_all_mapped_inputs(self, restart: bool = False) -> bool:
+        """Triggers synchronized Play (or Restart+Play from 0s) on all mapped vMix inputs."""
+        if not self.connected:
+            return False
+        ok_all = True
+        for cid in sorted(self.input_map.keys()):
+            in_num = self.input_map[cid]
+            if restart:
+                self._send_func("Restart", input_num=in_num)
+            if not self._send_func("Play", input_num=in_num):
+                ok_all = False
+        self.last_command = f"vMix {'RESTART+PLAY' if restart else 'PLAY'} ALL ({list(self.input_map.values())})"
+        return ok_all
+
+    def pause_all_mapped_inputs(self) -> bool:
+        """Triggers synchronized Pause on all mapped vMix inputs."""
+        if not self.connected:
+            return False
+        ok_all = True
+        for cid in sorted(self.input_map.keys()):
+            if not self._send_func("Pause", input_num=self.input_map[cid]):
+                ok_all = False
+        self.last_command = f"vMix PAUSE ALL ({list(self.input_map.values())})"
+        return ok_all
+
     def toggle_ftb(self, dry_run: bool = False) -> ExternalAdapterStatus:
         self.last_command = f"{'[DRY-RUN] ' if dry_run else ''}vMix FadeToBlack"
         if self.connected and not dry_run:
@@ -523,3 +558,9 @@ class UnifiedSwitcherHub:
         if self.vmix.connected and self.vmix.last_cam_positions_ms:
             return self.vmix.get_interpolated_cam_positions_ms()
         return None
+
+    def is_external_playback_paused(self) -> bool:
+        """Returns True when vMix is active/connected and all mapped video files are paused."""
+        if (self.active_platform == "VMIX" or self.vmix.connected) and self.vmix.is_all_mapped_videos_paused():
+            return True
+        return False

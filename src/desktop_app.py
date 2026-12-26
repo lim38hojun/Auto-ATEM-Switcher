@@ -1319,7 +1319,7 @@ class OBSDirectorWindow(QMainWindow):
         btn_atem_live_mv.clicked.connect(self._load_atem_multiview_preset)
         ts_g.addWidget(btn_atem_live_mv, 2, 5)
 
-        # Row 3: Live CAM 1~4 <-> vMix Input Mapping Combos (populated from vMix XML)
+        # Row 3: Live CAM 1~4 <-> vMix Input Mapping + One-Click vMix 4-Video Play/Pause/Restart
         vm_map_row = QHBoxLayout()
         vm_map_row.setSpacing(4)
         vm_map_row.addWidget(QLabel("vMix 매핑:"))
@@ -1330,6 +1330,26 @@ class OBSDirectorWindow(QMainWindow):
             cmb_vm.currentIndexChanged.connect(lambda _, c=cid: self._on_vmix_input_map_changed(c))
             self.vmix_map_combos[cid] = cmb_vm
             vm_map_row.addWidget(cmb_vm, stretch=1)
+
+        btn_vm_play = QPushButton("▶ 4재생")
+        btn_vm_play.setFixedWidth(56)
+        btn_vm_play.setStyleSheet("background-color: #15803d; border-color: #4ade80; color: white;")
+        btn_vm_play.setToolTip("vMix에 매핑된 4개 영상을 한 번에 동시 Play 합니다")
+        btn_vm_play.clicked.connect(lambda: self._vmix_transport_all("play"))
+        vm_map_row.addWidget(btn_vm_play)
+
+        btn_vm_restart = QPushButton("⏮ 0초시작")
+        btn_vm_restart.setFixedWidth(68)
+        btn_vm_restart.setToolTip("vMix에 매핑된 4개 영상을 0초부터 동시에 처음부터 재생(Restart+Play)합니다")
+        btn_vm_restart.clicked.connect(lambda: self._vmix_transport_all("restart"))
+        vm_map_row.addWidget(btn_vm_restart)
+
+        btn_vm_pause = QPushButton("⏸ 정지")
+        btn_vm_pause.setFixedWidth(52)
+        btn_vm_pause.setToolTip("vMix에 매핑된 4개 영상을 동시 일시정지합니다 (AI 자동전환도 함께 대기)")
+        btn_vm_pause.clicked.connect(lambda: self._vmix_transport_all("pause"))
+        vm_map_row.addWidget(btn_vm_pause)
+
         ts_g.addLayout(vm_map_row, 3, 0, 1, 6)
 
         self.tabs.addTab(tab_sw, "🔌 스위처 (ATEM · vMix · OBS)")
@@ -1850,7 +1870,16 @@ class OBSDirectorWindow(QMainWindow):
             elif kind == "black_standby":
                 self.ingestor.bind_camera_slot(cid, "black_standby")
             elif kind == "multiview_roi":
-                self.ingestor.bind_camera_slot(cid, "multiview_roi", multiview_slot=int(data[1]))
+                # Use selected (or auto-detected) ATEM HDMI capture card so per-slot selection opens live hardware too!
+                sel = self.cmb_atem_capture.currentData() if hasattr(self, "cmb_atem_capture") else None
+                if sel is not None:
+                    dev_idx, dev_name = int(sel[0]), str(sel[1])
+                else:
+                    hdmi = next((d for d in self.discovered_devices if d.device_role == "HDMI_MULTIVIEW_CAPTURE"), None)
+                    dev_idx, dev_name = (hdmi.index, hdmi.friendly_name) if hdmi is not None else (0, "")
+                self.ingestor.bind_camera_slot(
+                    cid, "multiview_roi", device_index=dev_idx, device_name=dev_name, multiview_slot=int(data[1])
+                )
             elif kind == "vmix_2x2_roi":
                 vmix_dev = next((d for d in self.discovered_devices if "vmix" in d.friendly_name.lower()), None)
                 dev_idx = vmix_dev.index if vmix_dev is not None else 0
@@ -2033,6 +2062,28 @@ class OBSDirectorWindow(QMainWindow):
         vmix_num = self.vmix_map_combos[cid].currentData()
         if vmix_num is not None:
             self.worker.post_command(lambda: self.switcher_hub.vmix.set_input_map({cid: int(vmix_num)}))
+
+    def _vmix_transport_all(self, action: str) -> None:
+        """Simultaneously triggers Play / Restart+Play / Pause on all 4 mapped vMix video inputs."""
+        def _do() -> None:
+            if not self.switcher_hub.vmix.connected:
+                raw = self.txt_vmix.text().strip()
+                host, port = (raw.split(":") + ["8088"])[:2]
+                if not self.switcher_hub.vmix.connect(host, int(port)):
+                    self.worker.log_event.emit("⚠️ vMix가 연결되어 있지 않습니다. 먼저 [vMix 연결]을 눌러주세요.")
+                    return
+            if action == "play":
+                self.switcher_hub.vmix.play_all_mapped_inputs(restart=False)
+            elif action == "restart":
+                self.switcher_hub.vmix.play_all_mapped_inputs(restart=True)
+                self.worker.reset_wall_clock()
+                self.ingestor.seek_frame(0)
+            else:
+                self.switcher_hub.vmix.pause_all_mapped_inputs()
+            self.switcher_hub.vmix.poll_state()
+            self.worker.log_event.emit(f"🎬 {self.switcher_hub.vmix.last_command}")
+
+        self.worker.post_command(_do)
 
     def _connect_vmix(self) -> None:
         raw = self.txt_vmix.text().strip()

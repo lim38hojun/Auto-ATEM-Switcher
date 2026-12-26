@@ -296,8 +296,12 @@ class MultiCamIngestor:
             cap = cv2.VideoCapture(dev_idx)
         if cap.isOpened():
             if want_1080p:
+                # Request MJPG + 30fps BEFORE resolution so USB 3.0 HDMI capture cards
+                # (MS2109/MS2130/Elgato/etc.) run at full 1080p30 instead of dropping to 5fps YUY2!
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+                cap.set(cv2.CAP_PROP_FPS, 30.0)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             self._device_caps[dev_idx] = cap
 

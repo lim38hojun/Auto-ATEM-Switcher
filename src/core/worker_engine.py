@@ -180,15 +180,36 @@ class DirectorWorkerThread(QThread):
                 )
 
                 # 5. Pro Broadcast Grammar State Machine Decision
-                decision = self.state_machine.step(
-                    t,
-                    metrics,
-                    is_beat_peak=audio_feat.is_beat_peak,
-                    active_channels=self.active_channels,
-                    song_section=audio_feat.song_section,
-                    is_beat_anticipated=audio_feat.is_beat_anticipated,
-                    camera_roles=self.scorer.camera_roles,
-                )
+                # Auto-freeze switching while vMix mapped videos are ALL Paused so AI waits for vMix Play!
+                if self.switcher_hub.is_external_playback_paused():
+                    # Keep hold timer frozen at 0 while waiting for vMix Play
+                    self.state_machine.last_switch_time = t
+                    decision = SwitchDecision(
+                        timestamp=round(t, 3),
+                        state="VMIX_PAUSED_HOLD",
+                        program_cam=self.state_machine.program_cam,
+                        preview_cam=self.state_machine.preview_cam,
+                        active_cam_count=len(self.active_channels),
+                        switched=False,
+                        switch_reason="vMix 일시정지 대기 중 (vMix에서 Play를 누르면 자동 스위칭 시작)",
+                        current_shot_duration=0.0,
+                        candidate_score_gap=0.0,
+                        recommended_transition="CUT",
+                        song_section=audio_feat.song_section,
+                        effective_min_hold=self.state_machine.config.min_hold_sec,
+                        effective_max_hold=self.state_machine.config.max_hold_sec,
+                        locked_cam=self.state_machine.locked_cam,
+                    )
+                else:
+                    decision = self.state_machine.step(
+                        t,
+                        metrics,
+                        is_beat_peak=audio_feat.is_beat_peak,
+                        active_channels=self.active_channels,
+                        song_section=audio_feat.song_section,
+                        is_beat_anticipated=audio_feat.is_beat_anticipated,
+                        camera_roles=self.scorer.camera_roles,
+                    )
 
                 # 6. Switcher I/O Dispatch (ATEM / vMix / OBS)
                 st = self.switcher_hub.sync_bus(
