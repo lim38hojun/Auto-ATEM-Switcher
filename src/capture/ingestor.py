@@ -1,25 +1,23 @@
 """
-Unified Multi-Camera Ingestion & Per-Slot Source Router (`src/capture/ingestor.py`).
+Unified Multi-Camera Ingestion, Wall-Clock FPS Sync & vMix 2x2 / ATEM 10-Split Router (`src/capture/ingestor.py`).
 
-Supports:
-  1. Per-Camera Slot Binding (`slot_bindings: Dict[int, CameraSlotBinding]`):
-     Each camera slot (Cam 1 ~ Cam 4) can independently be bound to:
-       - `"real_concert_mp4"`: 60-second real concert MP4 file (`data/real_concert/cam{N}_real_*.mp4`)
-       - `"video_file"`      : Any user-selected custom `.mp4` video file
-       - `"direct_device"`   : Specific Windows DirectShow USB/HDMI capture device (`device_index`)
-       - `"multiview_roi"`   : Quadrant #N cropped from an ATEM Mini Pro 10-Split Multiview feed
-       - `"synthetic"`       : Built-in concert simulator angle #N
-       - `"disabled"`        : Disconnected / OFF (automatically excluded by VisionScorer)
-  2. Global Quick-Modes:
-       - `real_concert_mp4` (4 synchronized 1-minute real concert MP4 files)
-       - `synthetic` (30-second synthetic concert scene)
-       - `multiview_crop` (1080p ATEM 10-split Multiview auto-crop)
-       - `live_webcam` (Live DirectShow capture card / OBS Virtual Camera)
-       - `custom_per_slot` (Independent source per camera slot 1..4)
+Key Sync & Multi-Platform Capabilities:
+  1. True Wall-Clock + Native FPS Video File Playback (`wall_time_sec`):
+     - Reads each file's true `CAP_PROP_FPS` so 20fps, 24fps, 29.97fps, 30fps, and 60fps MP4s
+       ALL play at exact 1.0x real-time speed with ZERO slow-motion / fast-forward drift.
+     - Supports `external_positions_ms` (vMix XML live `position` ms) slave-lock synchronization:
+       automatically re-aligns file frames to vMix's exact playback clock when drift > 4 frames.
+  2. vMix 2x2 Quad Multiview Crop (`VMIX_2X2_ROIS`, `vmix_2x2_roi`):
+     - Splits a single `vMix Video` (External Output / Virtual Camera) 1080p 2x2 quad stream
+       into Cam 1 (TL), Cam 2 (TR), Cam 3 (BL), Cam 4 (BR) from the EXACT same frame -> 0ms sync drift!
+  3. `.vmix` XML Preset Video Path Extractor (`parse_vmix_preset_video_paths`):
+     - Reads saved `.vmix` presets to auto-import up to 4 local video files in one click.
+  4. ATEM Mini Pro 10-Split Multiview Safe Inner ROI Crop (`ATEM_10SPLIT_SAFE_ROIS`).
 """
 
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
@@ -60,6 +58,14 @@ ATEM_10SPLIT_SAFE_ROIS: Dict[int, NormalizedROI] = {
     4: NormalizedROI(1448 / 1920.0, 546 / 1080.0, 1912 / 1920.0, 782 / 1080.0),
 }
 
+# Exact 2x2 Quad Multiview ROIs for vMix Virtual Camera ("vMix Video") / 4-split feeds
+VMIX_2X2_ROIS: Dict[int, NormalizedROI] = {
+    1: NormalizedROI(0.0, 0.0, 0.5, 0.5),  # Top-Left  (Cam 1)
+    2: NormalizedROI(0.5, 0.0, 1.0, 0.5),  # Top-Right (Cam 2)
+    3: NormalizedROI(0.0, 0.5, 0.5, 1.0),  # Bot-Left  (Cam 3)
+    4: NormalizedROI(0.5, 0.5, 1.0, 1.0),  # Bot-Right (Cam 4)
+}
+
 
 REAL_CONCERT_DEFAULT_FILES: Dict[int, str] = {
     1: "data/real_concert/cam1_real_wide.mp4",
@@ -93,6 +99,66 @@ def crop_atem_multiview_frame(
     return channels
 
 
+def crop_vmix_2x2_frame(
+    quad_frame: np.ndarray,
+    target_size: Optional[Tuple[int, int]] = (640, 360),
+) -> Dict[int, np.ndarray]:
+    """Splits a 2x2 vMix MultiView / Virtual Camera frame into 4 synchronized camera channels."""
+    h, w = quad_frame.shape[:2]
+    channels: Dict[int, np.ndarray] = {}
+    for cam_id in range(1, 5):
+        x1, y1, x2, y2 = VMIX_2X2_ROIS[cam_id].to_pixel_slice(w, h)
+        cropped = quad_frame[y1:y2, x1:x2]
+        if target_size is not None and (cropped.shape[1], cropped.shape[0]) != target_size:
+            cropped = cv2.resize(cropped, target_size, interpolation=cv2.INTER_LINEAR)
+        channels[cam_id] = cropped.copy()
+    return channels
+
+
+def parse_vmix_preset_video_paths(preset_path: str | Path) -> List[Dict[str, str]]:
+    """
+    Parses a saved vMix `.vmix` XML preset file and extracts local video file paths & titles
+    for one-click 4-camera file import with exact vMix input ordering.
+    """
+    p = Path(preset_path)
+    if not p.exists():
+        return []
+    try:
+        tree = ET.parse(str(p))
+        root = tree.getroot()
+    except Exception:
+        return []
+
+    video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".ts", ".mts", ".wmv"}
+    results: List[Dict[str, str]] = []
+    idx = 0
+    for el in root.iter("Input"):
+        idx += 1
+        itype = str(el.attrib.get("Type", el.attrib.get("type", ""))).lower()
+        title = str(el.attrib.get("Title", el.attrib.get("title", "")) or "").strip()
+        raw_path = ""
+        # vMix stores file paths in the element text or OriginalTitle / Path attribute
+        for cand in (
+            (el.text or "").strip(),
+            str(el.attrib.get("Path", "")).strip(),
+            str(el.attrib.get("FileName", "")).strip(),
+            str(el.attrib.get("OriginalTitle", "")).strip(),
+        ):
+            if cand and Path(cand).suffix.lower() in video_exts:
+                raw_path = cand
+                break
+        if raw_path and (itype in ("", "video", "videolist") or Path(raw_path).suffix.lower() in video_exts):
+            results.append(
+                {
+                    "input_number": str(idx),
+                    "title": title or Path(raw_path).name,
+                    "file_path": raw_path,
+                    "exists": "1" if Path(raw_path).exists() else "0",
+                }
+            )
+    return results
+
+
 def scan_local_capture_devices(max_index: int = 5) -> List[Dict]:
     """Uses `WindowsDeviceManager` to return formal DirectShow/WMI device information."""
     hw_list = WindowsDeviceManager.discover_all_video_devices(max_probe=max_index)
@@ -112,8 +178,11 @@ def scan_local_capture_devices(max_index: int = 5) -> List[Dict]:
 
 class MultiCamIngestor:
     """
-    Unified multi-camera frame provider with full per-camera slot routing (`slot_bindings`)
-    and 60-second Real Concert MP4 playback support.
+    Unified multi-camera frame provider with:
+      - True native-FPS wall-clock file playback + vMix `position(ms)` slave sync
+      - vMix 2x2 Virtual Camera (`vMix Video`) 0-drift 4-quadrant auto-crop
+      - ATEM 10-split Multiview auto-crop
+      - Per-camera slot routing (`slot_bindings`)
     """
 
     def __init__(
@@ -138,6 +207,10 @@ class MultiCamIngestor:
 
         self.slot_bindings: Dict[int, CameraSlotBinding] = {}
         self._slot_file_caps: Dict[int, cv2.VideoCapture] = {}
+        self._slot_file_fps: Dict[int, float] = {}
+        self._slot_file_total_frames: Dict[int, int] = {}
+        self._slot_file_cur_idx: Dict[int, int] = {}
+        self._slot_file_cached: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
         self._device_caps: Dict[int, cv2.VideoCapture] = {}
         self._mv_cap: Optional[cv2.VideoCapture] = None
         self.last_hires_channels: Dict[int, np.ndarray] = {}
@@ -160,7 +233,10 @@ class MultiCamIngestor:
             if mode == "real_concert_mp4":
                 fpath = self.quad_paths.get(cid, REAL_CONCERT_DEFAULT_FILES[cid])
                 if not Path(fpath).exists():
-                    fpath = str(self.data_dir / f"cam{cid}_{'wide' if cid==1 else 'vocal' if cid==2 else 'guitar_solo' if cid==3 else 'roaming'}.mp4")
+                    fpath = str(
+                        self.data_dir
+                        / f"cam{cid}_{'wide' if cid==1 else 'vocal' if cid==2 else 'guitar_solo' if cid==3 else 'roaming'}.mp4"
+                    )
                 self.slot_bindings[cid] = CameraSlotBinding(
                     cam_id=cid,
                     source_type="video_file",
@@ -187,6 +263,14 @@ class MultiCamIngestor:
                     source_type="black_standby",
                     display_label="신호 대기 (검정 화면 — 장비/파일 연결 대기)",
                 )
+            elif mode == "vmix_2x2":
+                self.slot_bindings[cid] = CameraSlotBinding(
+                    cam_id=cid,
+                    source_type="vmix_2x2_roi",
+                    display_label=f"vMix 2x2 멀티뷰 #{cid}번 구역",
+                    device_index=self.webcam_index,
+                    multiview_slot=cid,
+                )
             elif mode in ("multiview_crop", "live_webcam"):
                 self.slot_bindings[cid] = CameraSlotBinding(
                     cam_id=cid,
@@ -204,31 +288,41 @@ class MultiCamIngestor:
 
         self._open_bound_resources()
 
+    def _open_device_cap(self, dev_idx: int, want_1080p: bool = False) -> None:
+        if dev_idx in self._device_caps:
+            return
+        cap = cv2.VideoCapture(dev_idx, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(dev_idx)
+        if cap.isOpened():
+            if want_1080p:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            self._device_caps[dev_idx] = cap
+
     def _open_bound_resources(self) -> None:
         for cid, binding in self.slot_bindings.items():
             if binding.source_type == "video_file" and binding.file_path and Path(binding.file_path).exists():
-                self._slot_file_caps[cid] = cv2.VideoCapture(binding.file_path)
-            elif binding.source_type == "direct_device":
-                dev_idx = binding.device_index
-                if dev_idx not in self._device_caps:
-                    cap = cv2.VideoCapture(dev_idx, cv2.CAP_DSHOW)
-                    if not cap.isOpened():
-                        cap = cv2.VideoCapture(dev_idx)
+                if cid not in self._slot_file_caps:
+                    cap = cv2.VideoCapture(binding.file_path)
                     if cap.isOpened():
-                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                        self._device_caps[dev_idx] = cap
+                        native_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+                        if native_fps < 5.0 or native_fps > 240.0:
+                            native_fps = 30.0
+                        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                        self._slot_file_caps[cid] = cap
+                        self._slot_file_fps[cid] = native_fps
+                        self._slot_file_total_frames[cid] = max(0, total_f)
+                        self._slot_file_cur_idx[cid] = -1
+                        self._slot_file_cached.pop(cid, None)
+            elif binding.source_type == "direct_device":
+                self._open_device_cap(binding.device_index, want_1080p=False)
+            elif binding.source_type == "vmix_2x2_roi":
+                self._open_device_cap(binding.device_index, want_1080p=True)
             elif binding.source_type == "multiview_roi":
                 if self.mode == "live_webcam":
-                    dev_idx = binding.device_index
-                    if dev_idx not in self._device_caps:
-                        cap = cv2.VideoCapture(dev_idx, cv2.CAP_DSHOW)
-                        if not cap.isOpened():
-                            cap = cv2.VideoCapture(dev_idx)
-                        if cap.isOpened():
-                            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-                            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
-                            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                            self._device_caps[dev_idx] = cap
+                    self._open_device_cap(binding.device_index, want_1080p=True)
                 elif self._mv_cap is None:
                     mv_p = self.multiview_path or str(self.data_dir / "multiview_10split.mp4")
                     if Path(mv_p).exists():
@@ -243,13 +337,14 @@ class MultiCamIngestor:
         file_path: str = "",
         multiview_slot: Optional[int] = None,
     ) -> CameraSlotBinding:
-        """
-        Directly assigns a specific video capture device, MP4 file, or Multiview ROI slot
-        to an individual camera card (`cam_id` in 1..4).
-        """
+        """Directly assigns a video capture device, MP4 file, vMix 2x2 ROI, or ATEM Multiview ROI slot."""
         if cam_id in self._slot_file_caps:
             self._slot_file_caps[cam_id].release()
             del self._slot_file_caps[cam_id]
+        self._slot_file_fps.pop(cam_id, None)
+        self._slot_file_total_frames.pop(cam_id, None)
+        self._slot_file_cur_idx.pop(cam_id, None)
+        self._slot_file_cached.pop(cam_id, None)
 
         mv_slot = multiview_slot or cam_id
         if source_type == "disabled":
@@ -261,8 +356,12 @@ class MultiCamIngestor:
                 label = f"장치 연결: {device_name or f'DirectShow #{device_index}'}"
             elif source_type == "video_file":
                 label = f"파일: {Path(file_path).name}"
+            elif source_type == "vmix_2x2_roi":
+                label = f"vMix 2x2 #{mv_slot} ({device_name or f'Device #{device_index}'})"
             elif source_type == "multiview_roi":
                 label = f"ATEM 멀티뷰 #{mv_slot}번 구역"
+            elif source_type == "black_standby":
+                label = "신호 대기 (검정 화면)"
             else:
                 label = f"가상 카메라 #{cam_id}"
 
@@ -291,7 +390,6 @@ class MultiCamIngestor:
                         display_label="사용 안 함 (꺼짐)",
                     )
                 elif self.slot_bindings.get(cid) and self.slot_bindings[cid].source_type == "disabled":
-                    # Restore to current mode default
                     self._apply_mode_to_slot_bindings(self.mode)
                     break
 
@@ -313,19 +411,109 @@ class MultiCamIngestor:
 
     def seek_frame(self, frame_idx: int) -> None:
         self.frame_idx = max(0, frame_idx)
-        for cap in self._slot_file_caps.values():
+        for cid, cap in self._slot_file_caps.items():
             cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_idx)
+            self._slot_file_cur_idx[cid] = self.frame_idx - 1
+            self._slot_file_cached.pop(cid, None)
         if self._mv_cap is not None:
             self._mv_cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_idx % TOTAL_FRAMES)
 
-    def read_next(self) -> Tuple[Dict[int, np.ndarray], Dict, Optional[np.ndarray]]:
-        t = (self.frame_idx % 1200) / self.fps
-        
+    def _read_video_file_synced(
+        self,
+        cid: int,
+        wall_time_sec: Optional[float],
+        ext_pos_ms: Optional[float],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Reads the exact frame for file slot `cid`:
+          - Deterministic step mode (`wall_time_sec is None` and `ext_pos_ms is None`): reads next frame.
+          - Real-time synced mode: computes target frame from `ext_pos_ms` (vMix Master Clock) or
+            `wall_time_sec * native_fps` so 20/24/30/60fps files play at exact 1.0x speed with zero drift!
+        """
+        cap = self._slot_file_caps[cid]
+        native_fps = self._slot_file_fps.get(cid, 30.0)
+        total_f = self._slot_file_total_frames.get(cid, 0)
+        cur_idx = self._slot_file_cur_idx.get(cid, -1)
+
+        if ext_pos_ms is None and wall_time_sec is None:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ok, frame = cap.read()
+                cur_idx = 0
+            else:
+                cur_idx += 1
+            self._slot_file_cur_idx[cid] = cur_idx
+            if ok and frame is not None:
+                lo = cv2.resize(frame, (CAM_W, CAM_H))
+                self._slot_file_cached[cid] = (lo, frame)
+                return lo, frame
+            blk = make_no_signal_frame()
+            return blk, blk
+
+        # Compute exact target frame index from vMix ms clock (priority) or monotonic wall clock
+        if ext_pos_ms is not None and ext_pos_ms >= 0.0:
+            raw_target = int(round((ext_pos_ms / 1000.0) * native_fps))
+        else:
+            raw_target = int(round(max(0.0, float(wall_time_sec or 0.0)) * native_fps))
+
+        target_idx = (raw_target % total_f) if total_f > 0 else raw_target
+
+        # Reuse cached frame if target_idx hasn't advanced yet (prevents 20/24fps fast-forward!)
+        if target_idx == cur_idx and cid in self._slot_file_cached:
+            return self._slot_file_cached[cid]
+
+        delta = target_idx - cur_idx
+        if 1 <= delta <= 5:
+            # Smoothly grab intermediate frames (prevents 60fps slow-motion without costly keyframe seek!)
+            for _ in range(delta - 1):
+                cap.grab()
+            ok, frame = cap.read()
+        else:
+            # Large jump / loop wrap / initial vMix sync alignment -> seek directly
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+            ok, frame = cap.read()
+
+        if not ok or frame is None:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = cap.read()
+            target_idx = 0
+
+        self._slot_file_cur_idx[cid] = target_idx
+        if ok and frame is not None:
+            lo = cv2.resize(frame, (CAM_W, CAM_H))
+            self._slot_file_cached[cid] = (lo, frame)
+            return lo, frame
+
+        blk = make_no_signal_frame()
+        return blk, blk
+
+    def read_next(
+        self,
+        wall_time_sec: Optional[float] = None,
+        external_positions_ms: Optional[Dict[int, float]] = None,
+    ) -> Tuple[Dict[int, np.ndarray], Dict, Optional[np.ndarray]]:
+        t = float(wall_time_sec) if wall_time_sec is not None else ((self.frame_idx % 1200) / self.fps)
+        ext_pos = external_positions_ms or {}
+
         needs_synthetic = any(b.source_type == "synthetic" for b in self.slot_bindings.values())
         raw_mv: Optional[np.ndarray] = None
         mv_cropped: Optional[Dict[int, np.ndarray]] = None
+        vmix_2x2_lo: Optional[Dict[int, np.ndarray]] = None
+        vmix_2x2_hi: Optional[Dict[int, np.ndarray]] = None
 
-        # Pre-read multiview frame if any slot uses `multiview_roi`
+        # 1. Pre-read vMix 2x2 Virtual Camera (`vMix Video`) once for all slots -> 0ms drift!
+        vmix_slots = [b for b in self.slot_bindings.values() if b.source_type == "vmix_2x2_roi"]
+        if vmix_slots:
+            dev_idx = vmix_slots[0].device_index
+            if dev_idx in self._device_caps:
+                ok, quad_f = self._device_caps[dev_idx].read()
+                if ok and quad_f is not None:
+                    raw_mv = quad_f
+                    vmix_2x2_hi = crop_vmix_2x2_frame(quad_f, target_size=None)
+                    vmix_2x2_lo = crop_vmix_2x2_frame(quad_f, target_size=(CAM_W, CAM_H))
+
+        # 2. Pre-read ATEM 10-Split Multiview frame if any slot uses `multiview_roi`
         if any(b.source_type == "multiview_roi" for b in self.slot_bindings.values()):
             if self.mode == "live_webcam" and self.webcam_index in self._device_caps:
                 ok, live_f = self._device_caps[self.webcam_index].read()
@@ -354,7 +542,6 @@ class MultiCamIngestor:
                 "audio_rms": 0.0,
                 "audio_high_freq_energy": 0.0,
                 "solo_instrument_cam": None,
-                # Keys required by compose_atem_10split_multiview for overlay text
                 "phase_name": "Live",
                 "beat_idx": 0,
                 "downbeat": False,
@@ -379,18 +566,9 @@ class MultiCamIngestor:
 
             stype = binding.source_type if binding else "black_standby"
             if stype == "video_file" and cid in self._slot_file_caps:
-                cap = self._slot_file_caps[cid]
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    ok, frame = cap.read()
-                if ok and frame is not None:
-                    hires_channels[cid] = frame
-                    channels[cid] = cv2.resize(frame, (CAM_W, CAM_H))
-                else:
-                    blk = make_no_signal_frame()
-                    channels[cid] = blk
-                    hires_channels[cid] = blk
+                lo, hi = self._read_video_file_synced(cid, wall_time_sec, ext_pos.get(cid))
+                channels[cid] = lo
+                hires_channels[cid] = hi
             elif stype == "direct_device" and binding and binding.device_index in self._device_caps:
                 cap = self._device_caps[binding.device_index]
                 ok, frame = cap.read()
@@ -401,6 +579,10 @@ class MultiCamIngestor:
                     blk = make_no_signal_frame()
                     channels[cid] = blk
                     hires_channels[cid] = blk
+            elif stype == "vmix_2x2_roi" and vmix_2x2_lo is not None and vmix_2x2_hi is not None:
+                slot_idx = binding.multiview_slot if binding else cid
+                channels[cid] = vmix_2x2_lo.get(slot_idx, make_no_signal_frame())
+                hires_channels[cid] = vmix_2x2_hi.get(slot_idx, make_no_signal_frame())
             elif stype == "multiview_roi" and mv_cropped is not None:
                 slot_idx = binding.multiview_slot if binding else cid
                 f_mv = mv_cropped.get(slot_idx, make_no_signal_frame())
@@ -431,6 +613,10 @@ class MultiCamIngestor:
         for cap in self._slot_file_caps.values():
             cap.release()
         self._slot_file_caps.clear()
+        self._slot_file_fps.clear()
+        self._slot_file_total_frames.clear()
+        self._slot_file_cur_idx.clear()
+        self._slot_file_cached.clear()
         for cap in self._device_caps.values():
             cap.release()
         self._device_caps.clear()

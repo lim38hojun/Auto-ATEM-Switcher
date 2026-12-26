@@ -67,7 +67,11 @@ from src.capture.audio_ingestor import (
     discover_audio_output_devices,
 )
 from src.capture.device_manager import VideoHardwareDevice, WindowsDeviceManager
-from src.capture.ingestor import REAL_CONCERT_DEFAULT_FILES, MultiCamIngestor
+from src.capture.ingestor import (
+    REAL_CONCERT_DEFAULT_FILES,
+    MultiCamIngestor,
+    parse_vmix_preset_video_paths,
+)
 from src.core.worker_engine import DirectorWorkerThread, FramePacket
 from src.engine.state_machine import BroadcastStateMachine, GENRE_PRESETS
 from src.pipeline.audio_analyzer import AudioAnalyzer
@@ -1089,6 +1093,11 @@ class OBSDirectorWindow(QMainWindow):
         opt_row.addWidget(self.chk_energy_tempo)
 
         opt_row.addStretch()
+        btn_sync_zero = QPushButton("🔄 4영상 싱크 정렬")
+        btn_sync_zero.setToolTip("지정한 MP4 영상 4개의 재생 위치와 시계를 0초 기준으로 즉시 동기화합니다")
+        btn_sync_zero.clicked.connect(self._sync_all_video_files_now)
+        opt_row.addWidget(btn_sync_zero)
+
         btn_real_mp4 = QPushButton("🎸 실제 공연 1분 MP4 일괄 배치")
         btn_real_mp4.clicked.connect(self._load_real_concert_mp4_preset)
         opt_row.addWidget(btn_real_mp4)
@@ -1165,20 +1174,33 @@ class OBSDirectorWindow(QMainWindow):
         ta_v.addWidget(self.lbl_audio_status)
         self.tabs.addTab(tab_aud, "🎙️ 오디오 · FOH 채널 매핑")
 
-        # ---- TAB 3: 스위처 플랫폼 (ATEM / vMix / OBS) ----
+        # ---- TAB 3: 스위처 플랫폼 (ATEM / vMix / OBS) + vMix 4소스 원클릭 가져오기 ----
         tab_sw = QWidget()
         ts_g = QGridLayout(tab_sw)
-        ts_g.setContentsMargins(10, 8, 10, 6)
-        ts_g.setSpacing(6)
+        ts_g.setContentsMargins(8, 6, 8, 5)
+        ts_g.setSpacing(5)
 
-        ts_g.addWidget(QLabel("활성 스위처 플랫폼:"), 0, 0)
+        ts_g.addWidget(QLabel("활성 플랫폼:"), 0, 0)
         self.cmb_platform = QComboBox()
-        self.cmb_platform.addItem("🎛️ ATEM Mini Pro (PyATEMMax UDP — 권장)", "ATEM")
-        self.cmb_platform.addItem("📺 vMix 직접 스위칭 (HTTP/XML API)", "VMIX")
-        self.cmb_platform.addItem("🎥 OBS Studio 직접 스위칭 (WebSocket v5)", "OBS")
+        self.cmb_platform.addItem("🎛️ ATEM Mini Pro (UDP)", "ATEM")
+        self.cmb_platform.addItem("📺 vMix 직접 스위칭 (HTTP/XML)", "VMIX")
+        self.cmb_platform.addItem("🎥 OBS Studio (WebSocket v5)", "OBS")
         self.cmb_platform.addItem("🔗 ATEM + OBS 동시 미러링", "ATEM_OBS")
         self.cmb_platform.currentIndexChanged.connect(self._on_platform_changed)
-        ts_g.addWidget(self.cmb_platform, 0, 1, 1, 3)
+        ts_g.addWidget(self.cmb_platform, 0, 1, 1, 2)
+
+        btn_vmix_oneclick = QPushButton("⚡ vMix 4소스 원클릭 가져오기")
+        btn_vmix_oneclick.setStyleSheet("background-color: #0284c7; border-color: #38bdf8; color: white;")
+        btn_vmix_oneclick.setToolTip(
+            "vMix XML에서 영상 소스 4개를 자동 매핑하고, vMix Video(2x2 가상카메라)가 켜져 있으면 즉시 4분할 동기화 수신합니다"
+        )
+        btn_vmix_oneclick.clicked.connect(self._oneclick_import_vmix_4sources)
+        ts_g.addWidget(btn_vmix_oneclick, 0, 3, 1, 2)
+
+        btn_vmix_preset = QPushButton("📂 .vmix 프리셋 4영상")
+        btn_vmix_preset.setToolTip("vMix에서 저장한 .vmix 프리셋 파일을 열어 4개 영상 경로를 한 번에 불러오고 vMix 시계와 싱크합니다")
+        btn_vmix_preset.clicked.connect(self._load_vmix_preset_4videos)
+        ts_g.addWidget(btn_vmix_preset, 0, 5)
 
         ts_g.addWidget(QLabel("ATEM IP:"), 1, 0)
         self.txt_ip = QLineEdit("192.168.10.240")
@@ -1187,23 +1209,36 @@ class OBSDirectorWindow(QMainWindow):
         btn_atem_conn.clicked.connect(self._connect_atem_switcher)
         ts_g.addWidget(btn_atem_conn, 1, 2)
 
-        ts_g.addWidget(QLabel("vMix Host:Port:"), 1, 3)
+        ts_g.addWidget(QLabel("vMix:"), 1, 3)
         self.txt_vmix = QLineEdit("127.0.0.1:8088")
         ts_g.addWidget(self.txt_vmix, 1, 4)
         btn_vmix_conn = QPushButton("vMix 연결")
         btn_vmix_conn.clicked.connect(self._connect_vmix)
         ts_g.addWidget(btn_vmix_conn, 1, 5)
 
-        ts_g.addWidget(QLabel("OBS Host:Port:"), 2, 0)
+        ts_g.addWidget(QLabel("OBS:"), 2, 0)
         self.txt_obs = QLineEdit("127.0.0.1:4455")
         ts_g.addWidget(self.txt_obs, 2, 1)
-        ts_g.addWidget(QLabel("OBS 암호:"), 2, 2)
         self.txt_obs_pw = QLineEdit("")
+        self.txt_obs_pw.setPlaceholderText("OBS WebSocket 암호")
         self.txt_obs_pw.setEchoMode(QLineEdit.Password)
-        ts_g.addWidget(self.txt_obs_pw, 2, 3, 1, 2)
+        ts_g.addWidget(self.txt_obs_pw, 2, 2, 1, 2)
         btn_obs_conn = QPushButton("OBS 연결")
         btn_obs_conn.clicked.connect(self._connect_obs)
-        ts_g.addWidget(btn_obs_conn, 2, 5)
+        ts_g.addWidget(btn_obs_conn, 2, 4, 1, 2)
+
+        # Row 3: Live CAM 1~4 <-> vMix Input Mapping Combos (populated from vMix XML)
+        vm_map_row = QHBoxLayout()
+        vm_map_row.setSpacing(4)
+        vm_map_row.addWidget(QLabel("vMix 매핑:"))
+        self.vmix_map_combos: Dict[int, QComboBox] = {}
+        for cid in range(1, 5):
+            cmb_vm = QComboBox()
+            cmb_vm.addItem(f"C{cid}→In {cid}", cid)
+            cmb_vm.currentIndexChanged.connect(lambda _, c=cid: self._on_vmix_input_map_changed(c))
+            self.vmix_map_combos[cid] = cmb_vm
+            vm_map_row.addWidget(cmb_vm, stretch=1)
+        ts_g.addLayout(vm_map_row, 3, 0, 1, 6)
 
         self.tabs.addTab(tab_sw, "🔌 스위처 (ATEM · vMix · OBS)")
 
@@ -1607,7 +1642,11 @@ class OBSDirectorWindow(QMainWindow):
             eff_style = "MIX" if cfg_mode == "AI_AUTO" else cfg_mode
 
         def _do_cut() -> None:
-            t = (self.ingestor.frame_idx % 1200) / float(FPS)
+            t = (
+                max(0.0, time.perf_counter() - self.worker._clock_origin_wall)
+                if self.worker._clock_origin_wall > 0.0
+                else (self.ingestor.frame_idx % 1200) / float(FPS)
+            )
             dec = self.state_machine.manual_cut(target_cam, t, style=eff_style, active_cam_count=len(self.active_channels))
             self.switcher_hub.sync_bus(
                 dec.program_cam,
@@ -1638,6 +1677,7 @@ class OBSDirectorWindow(QMainWindow):
         else:
             cmb.addItem("⬛ 신호 대기 (검정 화면 — 장비/파일 선택)", ("black_standby", cid))
         cmb.addItem(f"🖥️ ATEM 멀티뷰 #{cid}", ("multiview_roi", cid))
+        cmb.addItem(f"📺 vMix 2x2 멀티뷰 #{cid}", ("vmix_2x2_roi", cid))
         for dev in self.discovered_devices:
             cmb.addItem(f"🎥 {dev.friendly_name} (#{dev.index})", ("direct_device", dev.index, dev.friendly_name))
         if not self.is_frozen:
@@ -1658,6 +1698,13 @@ class OBSDirectorWindow(QMainWindow):
                 self.ingestor.bind_camera_slot(cid, "black_standby")
             elif kind == "multiview_roi":
                 self.ingestor.bind_camera_slot(cid, "multiview_roi", multiview_slot=int(data[1]))
+            elif kind == "vmix_2x2_roi":
+                vmix_dev = next((d for d in self.discovered_devices if "vmix" in d.friendly_name.lower()), None)
+                dev_idx = vmix_dev.index if vmix_dev is not None else 0
+                dev_name = vmix_dev.friendly_name if vmix_dev is not None else "vMix Video"
+                self.ingestor.bind_camera_slot(
+                    cid, "vmix_2x2_roi", device_index=dev_idx, device_name=dev_name, multiview_slot=int(data[1])
+                )
             elif kind == "direct_device":
                 self.ingestor.bind_camera_slot(cid, "direct_device", device_index=int(data[1]), device_name=str(data[2]))
             elif kind == "synthetic":
@@ -1744,6 +1791,38 @@ class OBSDirectorWindow(QMainWindow):
 
         self.worker.post_command(_conn)
 
+    def _sync_all_video_files_now(self) -> None:
+        def _do_sync() -> None:
+            self.worker.reset_wall_clock()
+            self.ingestor.seek_frame(0)
+            self.audio.reset()
+
+        self.worker.post_command(_do_sync)
+        self._append_log("🔄 모든 영상 파일의 시계와 재생 위치를 0초 기준으로 완벽 동기화했습니다.")
+
+    def _refresh_vmix_map_combos(self) -> None:
+        inputs = self.switcher_hub.vmix.discovered_inputs
+        if not inputs:
+            return
+        cur_map = self.switcher_hub.vmix.input_map
+        for cid in range(1, 5):
+            cmb = self.vmix_map_combos[cid]
+            cmb.blockSignals(True)
+            cmb.clear()
+            selected_idx = 0
+            for idx, inp in enumerate(inputs):
+                tag = "🎥" if inp.is_video_source else "🔊"
+                cmb.addItem(f"C{cid}→{tag}#{inp.number} {inp.title[:12]}", inp.number)
+                if cur_map.get(cid) == inp.number:
+                    selected_idx = idx
+            cmb.setCurrentIndex(selected_idx)
+            cmb.blockSignals(False)
+
+    def _on_vmix_input_map_changed(self, cid: int) -> None:
+        vmix_num = self.vmix_map_combos[cid].currentData()
+        if vmix_num is not None:
+            self.worker.post_command(lambda: self.switcher_hub.vmix.set_input_map({cid: int(vmix_num)}))
+
     def _connect_vmix(self) -> None:
         raw = self.txt_vmix.text().strip()
         host, port = (raw.split(":") + ["8088"])[:2]
@@ -1753,9 +1832,117 @@ class OBSDirectorWindow(QMainWindow):
             if ok:
                 self.switcher_hub.set_platform("VMIX")
                 QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(f"● vMix LIVE ({host}:{port})"))
+                QTimer.singleShot(0, self._refresh_vmix_map_combos)
             self.worker.log_event.emit(f"📺 {self.switcher_hub.vmix.last_command}")
 
         self.worker.post_command(_conn)
+
+    def _oneclick_import_vmix_4sources(self) -> None:
+        """
+        One-click vMix 4-source import:
+          1. Connects to vMix XML API and auto-maps the top 4 video/camera inputs to Cam 1..4.
+          2. Re-scans Windows DirectShow devices for `vMix Video` (External 2x2 Virtual Camera):
+             - If found: binds Cam 1..4 to `vmix_2x2_roi` (0-frame drift simultaneous 4-quadrant crop!).
+             - If not found: keeps vMix Input mapping + live vMix `position(ms)` clock sync active and guides user.
+        """
+        raw = self.txt_vmix.text().strip()
+        host, port = (raw.split(":") + ["8088"])[:2]
+
+        def _do_import() -> None:
+            ok = self.switcher_hub.vmix.connect(host, int(port))
+            if not ok:
+                self.worker.log_event.emit(
+                    f"⚠️ vMix({host}:{port})에 연결할 수 없습니다. vMix [Settings → Web Controller]가 켜져 있는지 확인하세요."
+                )
+                return
+
+            self.switcher_hub.set_platform("VMIX")
+            mapped = self.switcher_hub.vmix.auto_map_four_video_inputs()
+            mapped_summary = ", ".join(f"CAM{c}=#{inp.number}({inp.title[:14]})" for c, inp in mapped.items())
+            self.worker.log_event.emit(f"⚡ [vMix 4소스 자동 매핑 완료] {mapped_summary}")
+
+            # Refresh DirectShow device list to detect `vMix Video` virtual camera
+            devs = WindowsDeviceManager.discover_all_video_devices(max_probe=6)
+            self.discovered_devices = devs
+            vmix_cam = next((d for d in devs if "vmix" in d.friendly_name.lower()), None)
+
+            if vmix_cam is not None:
+                self.ingestor.set_mode("vmix_2x2", webcam_index=vmix_cam.index)
+                for cid in range(1, 5):
+                    self.ingestor.bind_camera_slot(
+                        cid,
+                        "vmix_2x2_roi",
+                        device_index=vmix_cam.index,
+                        device_name=vmix_cam.friendly_name,
+                        multiview_slot=cid,
+                    )
+                self.active_channels = [1, 2, 3, 4]
+                self.worker.active_channels = [1, 2, 3, 4]
+                self.worker.log_event.emit(
+                    f"🎉 [{vmix_cam.friendly_name}] 가상카메라 자동 감지! 2×2 멀티뷰 4화면을 0ms 싱크로 자동 분할 수신합니다."
+                )
+                QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(f"● vMix 2x2 SYNC ({host}:{port})"))
+            else:
+                self.worker.log_event.emit(
+                    "ℹ️ vMix Input 1~4 스위칭 매핑 + 실시간 position(ms) 시계 싱크가 활성화되었습니다!\n"
+                    "   ↳ 영상 화면까지 원클릭 수신하려면: (1) vMix에서 [External] 출력(2x2 MultiView → vMix Video)을 켜고 다시 누르거나, "
+                    "(2) 옆의 [📂 .vmix 프리셋 4영상] 버튼으로 저장된 .vmix 파일을 열어 4개 영상을 한 번에 불러오세요."
+                )
+                QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(f"● vMix LIVE ({host}:{port})"))
+
+            QTimer.singleShot(0, self._refresh_vmix_map_combos)
+
+        self.worker.post_command(_do_import)
+
+    def _load_vmix_preset_4videos(self) -> None:
+        """Loads up to 4 local video files directly from a saved vMix `.vmix` XML preset in one click."""
+        fpath, _ = QFileDialog.getOpenFileName(
+            self,
+            "vMix 프리셋 파일(.vmix) 선택 — 4개 영상 경로 자동 불러오기",
+            str(Path.home()),
+            "vMix Presets (*.vmix *.xml);;All Files (*.*)",
+        )
+        if not fpath:
+            return
+        entries = parse_vmix_preset_video_paths(fpath)
+        valid_entries = [e for e in entries if e["exists"] == "1"]
+        if not valid_entries:
+            self._append_log(f"⚠️ [{Path(fpath).name}] 프리셋에서 로컬에 존재하는 영상 파일 경로를 찾지 못했습니다.")
+            return
+
+        chosen = valid_entries[:4]
+        loaded_cids: List[int] = []
+        vmix_num_map: Dict[int, int] = {}
+
+        def _bind_all() -> None:
+            for idx, entry in enumerate(chosen, start=1):
+                self.ingestor.bind_camera_slot(idx, "video_file", file_path=entry["file_path"])
+                loaded_cids.append(idx)
+                try:
+                    vmix_num_map[idx] = int(entry["input_number"])
+                except ValueError:
+                    pass
+            if vmix_num_map:
+                self.switcher_hub.vmix.set_input_map(vmix_num_map)
+            self.active_channels = list(loaded_cids)
+            self.worker.active_channels = list(loaded_cids)
+            self.worker.reset_wall_clock()
+            self.ingestor.seek_frame(0)
+            # Auto-load real audio track from first preset video if present
+            if self.audio_ingestor.load_mp4_audio(chosen[0]["file_path"]):
+                QTimer.singleShot(0, lambda: self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}"))
+
+        self.worker.post_command(_bind_all)
+        for idx, entry in enumerate(chosen, start=1):
+            cmb = self.cam_source_combos[idx]
+            cmb.blockSignals(True)
+            cmb.insertItem(0, f"📺 vMix: {Path(entry['file_path']).name}", ("custom_mp4", entry["file_path"]))
+            cmb.setCurrentIndex(0)
+            cmb.blockSignals(False)
+        self._append_log(
+            f"📂 [.vmix 프리셋 4영상 원클릭 로드 완료] 총 {len(chosen)}개 영상 로드 & 0초 싱크 정렬: "
+            + ", ".join(f"CAM{i}={Path(e['file_path']).name}" for i, e in enumerate(chosen, 1))
+        )
 
     def _connect_obs(self) -> None:
         raw = self.txt_obs.text().strip()

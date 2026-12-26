@@ -83,6 +83,11 @@ class DirectorWorkerThread(QThread):
         self._running: bool = False
         self._cmd_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
         self._last_tally_poll: float = 0.0
+        self._clock_origin_wall: float = 0.0
+
+    def reset_wall_clock(self) -> None:
+        """Resets the shared playback wall-clock origin so all file sources align to t=0."""
+        self._clock_origin_wall = time.perf_counter()
 
     def post_command(self, fn: Callable[[], None]) -> None:
         """Queues a state/configuration command to execute safely on the worker thread."""
@@ -110,16 +115,18 @@ class DirectorWorkerThread(QThread):
     def run(self) -> None:
         self._running = True
         frame_period = 1.0 / max(10.0, self.target_fps)
+        self._clock_origin_wall = time.perf_counter()
 
         while self._running:
             t_wall_start = time.perf_counter()
             self._drain_commands()
 
             try:
-                t = (self.ingestor.frame_idx % 1200) / float(FPS)
+                # True monotonic wall-clock time (eliminates 20fps vs 30fps 1.5x drift!)
+                t = max(0.0, t_wall_start - self._clock_origin_wall)
 
-                # 1. Bidirectional hardware tally poll (~5Hz)
-                if t_wall_start - self._last_tally_poll >= 0.20:
+                # 1. Bidirectional hardware/vMix tally + vMix position(ms) poll (~4Hz)
+                if t_wall_start - self._last_tally_poll >= 0.25:
                     self._last_tally_poll = t_wall_start
                     ext_tally = self.switcher_hub.poll_external_tally()
                     if ext_tally is not None:
@@ -132,9 +139,19 @@ class DirectorWorkerThread(QThread):
 
                 prev_pgm = self.state_machine.program_cam
 
-                # 2. Video + Synchronized Audio Capture
-                channels, meta, _ = self.ingestor.read_next()
-                pcm_chunk = self.audio_ingestor.get_audio_chunk_at(t, window_sec=0.064)
+                # 2. Wall-Clock + vMix position(ms) Synchronized Video & Audio Capture
+                ext_positions_ms = self.switcher_hub.get_external_cam_positions_ms()
+                channels, meta, _ = self.ingestor.read_next(
+                    wall_time_sec=t,
+                    external_positions_ms=ext_positions_ms,
+                )
+                # Use vMix playback timestamp if available for MP4 audio alignment too
+                audio_t = t
+                if ext_positions_ms:
+                    first_ms = next(iter(ext_positions_ms.values()), None)
+                    if first_ms is not None and first_ms > 0:
+                        audio_t = first_ms / 1000.0
+                pcm_chunk = self.audio_ingestor.get_audio_chunk_at(audio_t, window_sec=0.064)
                 self.audio_ingestor.feed_monitor_output(pcm_chunk, step_sec=frame_period)
 
                 # 3. Real-Time Audio DSP (or Synthetic Metadata Fallback)
