@@ -200,13 +200,18 @@ class AudioIngestor:
         self.sample_rate = int(sample_rate)
         self.sync_offset_ms = float(sync_offset_ms)
         self.mode: str = "off"  # "off" | "mp4_file" | "live_device"
+        self.audio_routing_mode: str = "single_video_lock"  # "per_video_follow" | "single_video_lock" | "live_mic"
+        self.locked_audio_cam: int = 1
         self.source_label: str = "오디오 꺼짐 (메타데이터 모드)"
         self.num_channels: int = 2
 
-        # File PCM storage (float32, shape: (total_samples, 2))
+        # File PCM storage (single fallback + per-camera 4-slot independent audio tracks!)
         self._file_pcm: Optional[np.ndarray] = None
         self._file_path: Optional[str] = None
         self._file_duration_sec: float = 0.0
+        self._slot_pcms: Dict[int, np.ndarray] = {}
+        self._slot_labels: Dict[int, str] = {}
+        self._last_follow_cam: Optional[int] = None
 
         # Live capture ring buffer
         self._ring_len = max(4096, int(self.sample_rate * ring_seconds))
@@ -238,23 +243,64 @@ class AudioIngestor:
         """Sets audio-video sync compensation in milliseconds (-300ms .. +300ms)."""
         self.sync_offset_ms = max(-300.0, min(300.0, float(offset_ms)))
 
-    def load_mp4_audio(self, video_path: str | Path, max_duration_sec: float = 180.0) -> bool:
+    def set_audio_routing_mode(self, routing_mode: str) -> str:
         """
-        Extracts the real audio track from an MP4/MOV/MKV file via FFmpeg into memory
-        as 48kHz stereo float32 PCM so every video timestamp `t` receives exact audio samples.
+        Switches between the 3 intuitive audio routing modes:
+          - `"per_video_follow"`  : Follow active Program video's audio (with 15ms crossfade)
+          - `"single_video_lock"` : Lock audio to one chosen video (`locked_audio_cam`)
+          - `"live_mic"`          : Capture live Windows microphone / ATEM / HDMI / FOH ASIO device
         """
-        self.stop_live_stream()
+        m = str(routing_mode).lower()
+        if m in ("per_video_follow", "single_video_lock", "live_mic"):
+            self.audio_routing_mode = m
+            if m != "live_mic":
+                self.stop_live_stream()
+                if self._slot_pcms or self._file_pcm is not None:
+                    self.mode = "mp4_file"
+        return self.audio_routing_mode
+
+    def set_locked_audio_cam(self, cam_id: int) -> int:
+        if int(cam_id) in (1, 2, 3, 4):
+            self.locked_audio_cam = int(cam_id)
+        return self.locked_audio_cam
+
+    def get_slot_audio_status(self) -> Dict[int, bool]:
+        """Returns `{1: has_audio, 2: ..., 3: ..., 4: ...}` for UI track badges."""
+        return {cid: (cid in self._slot_pcms and len(self._slot_pcms[cid]) > 0) for cid in range(1, 5)}
+
+    def get_slot_audio_label(self, cam_id: int) -> str:
+        return self._slot_labels.get(int(cam_id), "오디오 없음")
+
+    def set_slot_pcm(self, cam_id: int, pcm: np.ndarray, label: str = "") -> None:
+        """Directly stores a stereo float32 PCM track for camera slot `cam_id` (1..4)."""
+        cid = int(cam_id)
+        if cid not in (1, 2, 3, 4):
+            return
+        if pcm.ndim == 1:
+            stereo = np.stack([pcm, pcm], axis=-1).astype(np.float32)
+        elif pcm.shape[1] >= 2:
+            stereo = pcm[:, :2].astype(np.float32)
+        else:
+            stereo = np.repeat(pcm[:, :1], 2, axis=1).astype(np.float32)
+        self._slot_pcms[cid] = stereo.copy()
+        self._slot_labels[cid] = label or f"CAM {cid} 오디오"
+        if self.audio_routing_mode != "live_mic":
+            self.mode = "mp4_file"
+
+    def clear_slot_audio(self, cam_id: int) -> None:
+        self._slot_pcms.pop(int(cam_id), None)
+        self._slot_labels.pop(int(cam_id), None)
+
+    def _decode_file_to_pcm(self, video_path: str | Path, max_duration_sec: float = 180.0) -> Optional[np.ndarray]:
         p = Path(video_path)
         if not p.exists():
             self.last_error = f"오디오 원본 파일을 찾을 수 없음: {p}"
-            self.mode = "off"
-            return False
+            return None
 
         ff = _find_ffmpeg()
         if not ff:
             self.last_error = "FFmpeg 미설치 — MP4 오디오 추출 불가"
-            self.mode = "off"
-            return False
+            return None
 
         cmd = [
             ff,
@@ -277,32 +323,58 @@ class AudioIngestor:
         try:
             proc = subprocess.run(cmd, capture_output=True, timeout=20.0)
             if proc.returncode != 0 or not proc.stdout:
-                self.last_error = (proc.stderr.decode("utf-8", errors="replace").strip() or "MP4에 오디오 트랙이 없음")
-                self._file_pcm = None
-                self.mode = "off"
-                return False
-
+                self.last_error = proc.stderr.decode("utf-8", errors="replace").strip() or "MP4에 오디오 트랙이 없음"
+                return None
             raw = np.frombuffer(proc.stdout, dtype=np.float32)
             usable = (len(raw) // 2) * 2
             if usable < 1024:
-                self._file_pcm = None
-                self.mode = "off"
-                return False
-
-            pcm = raw[:usable].reshape(-1, 2).copy()
-            self._file_pcm = pcm
-            self._file_path = str(p)
-            self._file_duration_sec = len(pcm) / float(self.sample_rate)
-            self.num_channels = 2
-            self.mode = "mp4_file"
-            self.source_label = f"🎵 MP4 실음원 ({p.name}, {self._file_duration_sec:.1f}s)"
+                self.last_error = "오디오 트랙 길이가 너무 짧음"
+                return None
             self.last_error = ""
-            return True
+            return raw[:usable].reshape(-1, 2).copy()
         except Exception as exc:
             self.last_error = f"MP4 오디오 디코딩 실패: {exc}"
-            self._file_pcm = None
-            self.mode = "off"
+            return None
+
+    def load_slot_audio(self, cam_id: int, video_path: str | Path, max_duration_sec: float = 180.0) -> bool:
+        """Extracts & stores the embedded audio track for an individual camera slot (`1..4`)."""
+        cid = int(cam_id)
+        if cid not in (1, 2, 3, 4):
             return False
+        pcm = self._decode_file_to_pcm(video_path, max_duration_sec=max_duration_sec)
+        if pcm is None:
+            self.clear_slot_audio(cid)
+            return False
+        dur = len(pcm) / float(self.sample_rate)
+        self.set_slot_pcm(cid, pcm, label=f"{Path(video_path).name} ({dur:.1f}s)")
+        self.num_channels = 2
+        if self.audio_routing_mode != "live_mic":
+            self.mode = "mp4_file"
+            self.source_label = f"🎵 CAM {cid} 실음원 ({Path(video_path).name})"
+        return True
+
+    def load_mp4_audio(self, video_path: str | Path, max_duration_sec: float = 180.0) -> bool:
+        """
+        Extracts the real audio track from an MP4/MOV/MKV file via FFmpeg into memory
+        as 48kHz stereo float32 PCM so every video timestamp `t` receives exact audio samples.
+        """
+        self.stop_live_stream()
+        p = Path(video_path)
+        pcm = self._decode_file_to_pcm(p, max_duration_sec=max_duration_sec)
+        if pcm is None:
+            self._file_pcm = None
+            if not self._slot_pcms:
+                self.mode = "off"
+            return False
+
+        self._file_pcm = pcm
+        self._file_path = str(p)
+        self._file_duration_sec = len(pcm) / float(self.sample_rate)
+        self.num_channels = 2
+        self.mode = "mp4_file"
+        self.source_label = f"🎵 MP4 실음원 ({p.name}, {self._file_duration_sec:.1f}s)"
+        self.last_error = ""
+        return True
 
     def start_live_device(
         self,
@@ -359,6 +431,7 @@ class AudioIngestor:
             self._sd_stream = stream
             self.live_device_index = device_index
             self.mode = "live_device"
+            self.audio_routing_mode = "live_mic"
             dname = device_name or str(dev_info.get("name", f"Device #{device_index}"))
             self.source_label = f"🎙️ 라이브 입력: {dname} ({ch}ch @ {sr // 1000}kHz)"
             self.last_error = ""
@@ -439,14 +512,33 @@ class AudioIngestor:
         self.last_error = ""
         return True
 
-    def get_audio_chunk_at(self, timestamp: float, window_sec: float = 0.064) -> Optional[np.ndarray]:
+    def _slice_pcm_window(self, pcm: np.ndarray, timestamp: float, win_samples: int) -> np.ndarray:
+        total = len(pcm)
+        eff_t = max(0.0, float(timestamp) + (self.sync_offset_ms / 1000.0))
+        end_idx = int(round(eff_t * self.sample_rate)) % total
+        start_idx = (end_idx - win_samples) % total
+        if start_idx < end_idx:
+            return pcm[start_idx:end_idx].copy()
+        return np.concatenate([pcm[start_idx:], pcm[:end_idx]], axis=0).copy()
+
+    def get_audio_chunk_at(
+        self,
+        timestamp: float,
+        window_sec: float = 0.064,
+        active_program_cam: Optional[int] = None,
+        per_cam_timestamps: Optional[Dict[int, float]] = None,
+    ) -> Optional[np.ndarray]:
         """
-        Returns a `(window_samples, channels)` float32 PCM window aligned with `timestamp`
-        (plus `sync_offset_ms`). Returns `None` if audio ingest is off/unavailable.
+        Returns a `(window_samples, channels)` float32 PCM window according to the active
+        3-mode audio routing setting:
+          1. `live_mic`          : Live Windows microphone / ATEM / HDMI / ASIO hardware input
+          2. `per_video_follow`  : Audio track of currently ON-AIR `active_program_cam` (with 15ms pop-free crossfade)
+          3. `single_video_lock` : Audio track locked to `locked_audio_cam` (or fallback master track)
         """
         win_samples = max(256, int(round(window_sec * self.sample_rate)))
 
-        if self.mode == "live_device" and self._sd_stream is not None:
+        # Mode 3: Live Hardware Microphone / Audio Interface
+        if (self.audio_routing_mode == "live_mic" or self.mode == "live_device") and self._sd_stream is not None:
             offset_samples = int(round((max(0.0, self.sync_offset_ms) / 1000.0) * self.sample_rate))
             with self._ring_lock:
                 end = (self._ring_pos - offset_samples) % self._ring_len
@@ -455,14 +547,44 @@ class AudioIngestor:
                     return self._ring[start:end].copy()
                 return np.concatenate([self._ring[start:], self._ring[:end]], axis=0).copy()
 
+        if self.audio_routing_mode == "live_mic":
+            return None
+
+        cam_ts = per_cam_timestamps or {}
+
+        # Mode 1: Follow Active Program Video Audio (with smooth 15ms cosine crossfade)
+        if self.audio_routing_mode == "per_video_follow":
+            target_cam = active_program_cam if active_program_cam in (1, 2, 3, 4) else (self._last_follow_cam or 1)
+            prev_cam = self._last_follow_cam
+            self._last_follow_cam = target_cam
+
+            target_pcm = self._slot_pcms.get(target_cam)
+            if target_pcm is not None and len(target_pcm) >= win_samples:
+                t_cam = float(cam_ts.get(target_cam, timestamp))
+                new_chunk = self._slice_pcm_window(target_pcm, t_cam, win_samples)
+                if prev_cam is not None and prev_cam != target_cam and prev_cam in self._slot_pcms:
+                    prev_pcm = self._slot_pcms[prev_cam]
+                    if len(prev_pcm) >= win_samples:
+                        t_prev = float(cam_ts.get(prev_cam, timestamp))
+                        old_chunk = self._slice_pcm_window(prev_pcm, t_prev, win_samples)
+                        fade_n = min(win_samples, max(64, int(round(0.015 * self.sample_rate))))
+                        ramp = (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32))))[:, None]
+                        new_chunk[:fade_n] = old_chunk[:fade_n] * (1.0 - ramp) + new_chunk[:fade_n] * ramp
+                return new_chunk
+            if self._slot_pcms:
+                # Active slot has no audio track -> clean silence while other slots have audio
+                return np.zeros((win_samples, 2), dtype=np.float32)
+
+        # Mode 2: Single Video Audio Master Lock (`single_video_lock`)
+        if self.audio_routing_mode == "single_video_lock":
+            locked_pcm = self._slot_pcms.get(self.locked_audio_cam)
+            if locked_pcm is not None and len(locked_pcm) >= win_samples:
+                t_lock = float(cam_ts.get(self.locked_audio_cam, timestamp))
+                return self._slice_pcm_window(locked_pcm, t_lock, win_samples)
+
+        # Fallback to global `_file_pcm` (demo band track or `load_mp4_audio`)
         if self.mode == "mp4_file" and self._file_pcm is not None and len(self._file_pcm) >= win_samples:
-            total = len(self._file_pcm)
-            eff_t = max(0.0, float(timestamp) + (self.sync_offset_ms / 1000.0))
-            end_idx = int(round(eff_t * self.sample_rate)) % total
-            start_idx = (end_idx - win_samples) % total
-            if start_idx < end_idx:
-                return self._file_pcm[start_idx:end_idx].copy()
-            return np.concatenate([self._file_pcm[start_idx:], self._file_pcm[:end_idx]], axis=0).copy()
+            return self._slice_pcm_window(self._file_pcm, timestamp, win_samples)
 
         return None
 
@@ -560,3 +682,5 @@ class AudioIngestor:
         self.stop_live_stream()
         self.stop_monitor_output()
         self._file_pcm = None
+        self._slot_pcms.clear()
+        self._slot_labels.clear()

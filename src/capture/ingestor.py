@@ -321,7 +321,8 @@ class MultiCamIngestor:
             elif binding.source_type == "vmix_2x2_roi":
                 self._open_device_cap(binding.device_index, want_1080p=True)
             elif binding.source_type == "multiview_roi":
-                if self.mode == "live_webcam":
+                # Open live DirectShow HDMI Multiview capture card when in live_webcam mode OR when a hardware device name is bound
+                if self.mode == "live_webcam" or bool(binding.device_name):
                     self._open_device_cap(binding.device_index, want_1080p=True)
                 elif self._mv_cap is None:
                     mv_p = self.multiview_path or str(self.data_dir / "multiview_10split.mp4")
@@ -514,11 +515,14 @@ class MultiCamIngestor:
                     vmix_2x2_lo = crop_vmix_2x2_frame(quad_f, target_size=(CAM_W, CAM_H))
 
         # 2. Pre-read ATEM 10-Split Multiview frame if any slot uses `multiview_roi`
-        if any(b.source_type == "multiview_roi" for b in self.slot_bindings.values()):
-            if self.mode == "live_webcam" and self.webcam_index in self._device_caps:
-                ok, live_f = self._device_caps[self.webcam_index].read()
+        mv_slots = [b for b in self.slot_bindings.values() if b.source_type == "multiview_roi"]
+        if mv_slots:
+            mv_dev_idx = mv_slots[0].device_index if mv_slots[0].device_name else self.webcam_index
+            want_live_mv = (self.mode == "live_webcam") or bool(mv_slots[0].device_name)
+            if want_live_mv and mv_dev_idx in self._device_caps:
+                ok, live_f = self._device_caps[mv_dev_idx].read()
                 if ok and live_f is not None:
-                    raw_mv = cv2.resize(live_f, (1920, 1080))
+                    raw_mv = cv2.resize(live_f, (1920, 1080)) if live_f.shape[:2] != (1080, 1920) else live_f
                     mv_cropped = crop_atem_multiview_frame(raw_mv)
             if mv_cropped is None and self._mv_cap is not None and self._mv_cap.isOpened():
                 ok, mv_f = self._mv_cap.read()

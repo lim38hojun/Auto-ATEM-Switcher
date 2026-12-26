@@ -50,6 +50,7 @@ from PyQt5.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
@@ -1108,34 +1109,96 @@ class OBSDirectorWindow(QMainWindow):
         td_v.addLayout(opt_row)
         self.tabs.addTab(tab_dir, "🎛️ 연출 · 장르 템포")
 
-        # ---- TAB 2: 오디오 / FOH 멀티채널 매핑 ----
+        # ---- TAB 2: 직관적 3모드 오디오 선택 (각 영상 따라가기 / 한 영상 고정 / 마이크 지정) ----
         tab_aud = QWidget()
         ta_v = QVBoxLayout(tab_aud)
-        ta_v.setContentsMargins(10, 8, 10, 6)
-        ta_v.setSpacing(6)
+        ta_v.setContentsMargins(8, 6, 8, 5)
+        ta_v.setSpacing(5)
 
-        aud_src_row = QHBoxLayout()
-        aud_src_row.addWidget(QLabel("오디오 분석 소스:"))
+        # Row 1: 3 Intuitive Audio Mode Buttons
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(5)
+        self.btn_aud_mode_follow = QPushButton("🎬 각 영상 오디오 따라가기")
+        self.btn_aud_mode_lock = QPushButton("🔒 한 영상 오디오 고정")
+        self.btn_aud_mode_mic = QPushButton("🎙️ 마이크 / 장치 지정")
+        for b in (self.btn_aud_mode_follow, self.btn_aud_mode_lock, self.btn_aud_mode_mic):
+            b.setCheckable(True)
+            b.setFixedHeight(28)
+            b.setStyleSheet(
+                """
+                QPushButton { background-color: #202532; border: 1px solid #394256; color: #cbd5e1; }
+                QPushButton:checked { background-color: #0284c7; border: 1px solid #38bdf8; color: #ffffff; }
+                """
+            )
+        self.btn_aud_mode_lock.setChecked(True)  # Default: single-video master lock (safe for bands)
+        self.btn_aud_mode_follow.clicked.connect(lambda: self._on_audio_routing_mode_clicked("per_video_follow"))
+        self.btn_aud_mode_lock.clicked.connect(lambda: self._on_audio_routing_mode_clicked("single_video_lock"))
+        self.btn_aud_mode_mic.clicked.connect(lambda: self._on_audio_routing_mode_clicked("live_mic"))
+        mode_row.addWidget(self.btn_aud_mode_follow, stretch=1)
+        mode_row.addWidget(self.btn_aud_mode_lock, stretch=1)
+        mode_row.addWidget(self.btn_aud_mode_mic, stretch=1)
+        ta_v.addLayout(mode_row)
+
+        # Row 2: Mode-Specific Clean Controls (`QStackedWidget`)
+        self.aud_mode_stack = QStackedWidget()
+        self.aud_mode_stack.setFixedHeight(44)
+
+        # Page 0: Per-Video Follow Mode
+        pg_follow = QWidget()
+        pf_h = QHBoxLayout(pg_follow)
+        pf_h.setContentsMargins(4, 2, 4, 2)
+        pf_h.setSpacing(6)
+        self.lbl_follow_tracks = QLabel("🎬 송출 중인 카메라의 영상 오디오 자동 전환 (15ms 페이드) | C1🔇 C2🔇 C3🔇 C4🔇")
+        self.lbl_follow_tracks.setStyleSheet("color: #93c5fd; font-size: 11px;")
+        pf_h.addWidget(self.lbl_follow_tracks, stretch=1)
+        btn_demo_1 = QPushButton("🎸 내장 테스트음")
+        btn_demo_1.setToolTip("영상에 오디오가 없을 때 내장 124 BPM 밴드 리허설 트랙으로 DSP/VU를 테스트합니다")
+        btn_demo_1.clicked.connect(self._load_demo_band_audio)
+        pf_h.addWidget(btn_demo_1)
+        self.aud_mode_stack.addWidget(pg_follow)
+
+        # Page 1: Single Video Audio Master Lock Mode
+        pg_lock = QWidget()
+        pl_h = QHBoxLayout(pg_lock)
+        pl_h.setContentsMargins(4, 2, 4, 2)
+        pl_h.setSpacing(5)
+        pl_h.addWidget(QLabel("🔒 오디오 고정 영상:"))
+        self.aud_lock_cam_btns: Dict[int, QPushButton] = {}
+        for cid in range(1, 5):
+            bc = QPushButton(f"CAM {cid}")
+            bc.setCheckable(True)
+            bc.setFixedWidth(64)
+            bc.setFixedHeight(26)
+            bc.setChecked(cid == 1)
+            bc.clicked.connect(lambda _, c=cid: self._on_locked_audio_cam_clicked(c))
+            self.aud_lock_cam_btns[cid] = bc
+            pl_h.addWidget(bc)
+        self.lbl_lock_audio_info = QLabel("CAM 1 오디오 고정 (화면이 바뀌어도 소리 유지)")
+        self.lbl_lock_audio_info.setStyleSheet("color: #4ade80; font-size: 11px;")
+        pl_h.addWidget(self.lbl_lock_audio_info, stretch=1)
+        btn_demo_2 = QPushButton("🎸 내장 테스트음")
+        btn_demo_2.clicked.connect(self._load_demo_band_audio)
+        pl_h.addWidget(btn_demo_2)
+        self.aud_mode_stack.addWidget(pg_lock)
+
+        # Page 2: Live Microphone / ATEM / HDMI / ASIO Device Mode
+        pg_mic = QWidget()
+        pm_h = QHBoxLayout(pg_mic)
+        pm_h.setContentsMargins(4, 2, 4, 2)
+        pm_h.setSpacing(5)
+        pm_h.addWidget(QLabel("🎙️ 장치:"))
         self.cmb_audio_src = QComboBox()
         self._populate_audio_source_combo()
         self.cmb_audio_src.currentIndexChanged.connect(self._on_audio_source_changed)
-        aud_src_row.addWidget(self.cmb_audio_src, stretch=1)
+        pm_h.addWidget(self.cmb_audio_src, stretch=2)
 
-        self.lbl_audio_offset = QLabel("싱크 보정: 0ms")
-        self.lbl_audio_offset.setFixedWidth(98)
-        self.lbl_audio_offset.setStyleSheet("color: #38bdf8;")
-        aud_src_row.addWidget(self.lbl_audio_offset)
+        btn_ref_mic = QPushButton("🔄")
+        btn_ref_mic.setFixedWidth(28)
+        btn_ref_mic.setToolTip("연결된 마이크 / 오디오 인터페이스 목록 새로고침")
+        btn_ref_mic.clicked.connect(self._refresh_audio_devices)
+        pm_h.addWidget(btn_ref_mic)
 
-        self.slider_audio_offset = QSlider(Qt.Horizontal)
-        self.slider_audio_offset.setRange(-200, 200)
-        self.slider_audio_offset.setValue(0)
-        self.slider_audio_offset.setFixedWidth(150)
-        self.slider_audio_offset.valueChanged.connect(self._on_audio_offset_changed)
-        aud_src_row.addWidget(self.slider_audio_offset)
-        ta_v.addLayout(aud_src_row)
-
-        asio_row = QHBoxLayout()
-        asio_row.addWidget(QLabel("🎚️ 프로 ASIO/FOH 멀티채널 매핑 (4ch+ 장치용):"))
+        # Compact inline FOH ASIO channel map (optional for 4ch+ mixers)
         self.spn_ch_drum = QSpinBox()
         self.spn_ch_drum.setRange(0, 16)
         self.spn_ch_drum.setValue(1)
@@ -1145,34 +1208,52 @@ class OBSDirectorWindow(QMainWindow):
         self.spn_ch_guitar = QSpinBox()
         self.spn_ch_guitar.setRange(0, 16)
         self.spn_ch_guitar.setValue(4)
-        for txt, spn in (("드럼 Ch:", self.spn_ch_drum), ("보컬 Ch:", self.spn_ch_vocal), ("기타 Ch:", self.spn_ch_guitar)):
-            asio_row.addWidget(QLabel(txt))
-            spn.setFixedWidth(48)
-            asio_row.addWidget(spn)
-        btn_apply_asio = QPushButton("채널 매핑 적용")
+        for txt, spn in (("드럼", self.spn_ch_drum), ("보컬", self.spn_ch_vocal), ("기타", self.spn_ch_guitar)):
+            pm_h.addWidget(QLabel(txt))
+            spn.setFixedWidth(42)
+            pm_h.addWidget(spn)
+        btn_apply_asio = QPushButton("매핑")
+        btn_apply_asio.setFixedWidth(44)
+        btn_apply_asio.setToolTip("4채널 이상 ASIO/FOH 믹서에서 드럼·보컬·기타 채널 번호 적용")
         btn_apply_asio.clicked.connect(self._on_apply_asio_channel_map)
-        asio_row.addWidget(btn_apply_asio)
-        asio_row.addStretch()
-        ta_v.addLayout(asio_row)
+        pm_h.addWidget(btn_apply_asio)
+        self.aud_mode_stack.addWidget(pg_mic)
 
-        afv_row = QHBoxLayout()
-        afv_row.addWidget(QLabel("🔊 모니터/vMix 가상오디오 출력:"))
+        self.aud_mode_stack.setCurrentIndex(1)  # Start on Single Video Master Lock page
+        ta_v.addWidget(self.aud_mode_stack)
+
+        # Row 3: Shared Output (vMix / Speakers) + Sync Offset + ATEM AFV
+        out_row = QHBoxLayout()
+        out_row.setSpacing(6)
+        out_row.addWidget(QLabel("🔊 출력(vMix/스피커):"))
         self.cmb_audio_out = QComboBox()
         self._populate_audio_output_combo()
         self.cmb_audio_out.currentIndexChanged.connect(self._on_audio_output_changed)
-        afv_row.addWidget(self.cmb_audio_out, stretch=1)
+        out_row.addWidget(self.cmb_audio_out, stretch=1)
+
+        self.lbl_audio_offset = QLabel("싱크 0ms")
+        self.lbl_audio_offset.setFixedWidth(68)
+        self.lbl_audio_offset.setStyleSheet("color: #38bdf8; font-size: 10.5px;")
+        out_row.addWidget(self.lbl_audio_offset)
+
+        self.slider_audio_offset = QSlider(Qt.Horizontal)
+        self.slider_audio_offset.setRange(-200, 200)
+        self.slider_audio_offset.setValue(0)
+        self.slider_audio_offset.setFixedWidth(115)
+        self.slider_audio_offset.valueChanged.connect(self._on_audio_offset_changed)
+        out_row.addWidget(self.slider_audio_offset)
 
         self.btn_atem_afv = QPushButton("ATEM AFV [OFF]")
         self.btn_atem_afv.setCheckable(True)
-        self.btn_atem_afv.setToolTip("밴드 공연에서는 카메라 전환 시 음색이 튀지 않도록 AFV OFF(마스터 FOH 오디오 고정)를 권장합니다")
+        self.btn_atem_afv.setToolTip("밴드 공연에서는 카메라 전환 시 음색이 튀지 않도록 AFV OFF(FOH 마스터 고정) 권장")
         self.btn_atem_afv.clicked.connect(self._on_toggle_atem_afv)
-        afv_row.addWidget(self.btn_atem_afv)
-        ta_v.addLayout(afv_row)
+        out_row.addWidget(self.btn_atem_afv)
+        ta_v.addLayout(out_row)
 
-        self.lbl_audio_status = QLabel("ℹ️ MP4 실음원 또는 HDMI 캡처보드/FOH 오디오를 실시간 FFT 분석합니다.")
+        self.lbl_audio_status = QLabel("ℹ️ 3가지 모드 중 선택: [각 영상 따라가기] / [한 영상 고정] / [마이크 지정]")
         self.lbl_audio_status.setStyleSheet("color: #94a3b8; font-size: 10.5px;")
         ta_v.addWidget(self.lbl_audio_status)
-        self.tabs.addTab(tab_aud, "🎙️ 오디오 · FOH 채널 매핑")
+        self.tabs.addTab(tab_aud, "🎙️ 오디오 (3모드)")
 
         # ---- TAB 3: 스위처 플랫폼 (ATEM / vMix / OBS) + vMix 4소스 원클릭 가져오기 ----
         tab_sw = QWidget()
@@ -1220,12 +1301,23 @@ class OBSDirectorWindow(QMainWindow):
         self.txt_obs = QLineEdit("127.0.0.1:4455")
         ts_g.addWidget(self.txt_obs, 2, 1)
         self.txt_obs_pw = QLineEdit("")
-        self.txt_obs_pw.setPlaceholderText("OBS WebSocket 암호")
+        self.txt_obs_pw.setPlaceholderText("OBS 암호")
         self.txt_obs_pw.setEchoMode(QLineEdit.Password)
-        ts_g.addWidget(self.txt_obs_pw, 2, 2, 1, 2)
+        ts_g.addWidget(self.txt_obs_pw, 2, 2)
         btn_obs_conn = QPushButton("OBS 연결")
         btn_obs_conn.clicked.connect(self._connect_obs)
-        ts_g.addWidget(btn_obs_conn, 2, 4, 1, 2)
+        ts_g.addWidget(btn_obs_conn, 2, 3)
+
+        # Live ATEM HDMI Multiview Capture Device Selector (fixes #0 hardcoded bug!)
+        self.cmb_atem_capture = QComboBox()
+        self._populate_atem_capture_combo()
+        self.cmb_atem_capture.setToolTip("ATEM HDMI OUT(10분할 멀티뷰)에 연결된 USB 캡처보드를 선택하세요")
+        ts_g.addWidget(self.cmb_atem_capture, 2, 4)
+
+        btn_atem_live_mv = QPushButton("🖥️ ATEM 캡처 적용")
+        btn_atem_live_mv.setStyleSheet("background-color: #1e40af; border-color: #60a5fa; color: white;")
+        btn_atem_live_mv.clicked.connect(self._load_atem_multiview_preset)
+        ts_g.addWidget(btn_atem_live_mv, 2, 5)
 
         # Row 3: Live CAM 1~4 <-> vMix Input Mapping Combos (populated from vMix XML)
         vm_map_row = QHBoxLayout()
@@ -1422,68 +1514,129 @@ class OBSDirectorWindow(QMainWindow):
         self._append_log(f"🔊 오디오 모니터 출력 변경: {self.cmb_audio_out.currentText()}")
 
     def _populate_audio_source_combo(self) -> None:
+        """Populates live Windows Microphone / ATEM / HDMI Capture / ASIO audio input devices."""
         self.cmb_audio_src.blockSignals(True)
         self.cmb_audio_src.clear()
-        if self.has_bundled_real_mp4s:
-            self.cmb_audio_src.addItem("🎵 MP4 실음원 자동 동기화 (무음 MP4 시 내장 밴드 트랙)", ("mp4_auto", None))
-        else:
-            self.cmb_audio_src.addItem("🔇 오디오 입력 대기 (아래에서 HDMI/ASIO 장치 선택)", ("off", None))
+        self.cmb_audio_src.addItem("🎙️ 라이브 마이크 / 오디오 장치를 선택하세요...", ("none", None))
         for ad in self.discovered_audio_devices:
             self.cmb_audio_src.addItem(
-                f"🎙️ [{ad.hostapi}] {ad.name} ({ad.max_input_channels}ch) — {ad.role_hint_kr[:24]}",
+                f"🎙️ [{ad.hostapi}] {ad.name} ({ad.max_input_channels}ch) — {ad.role_hint_kr[:22]}",
                 ("live_device", ad.index, ad.max_input_channels, ad.name),
             )
-        self.cmb_audio_src.addItem("🎸 내장 밴드 리허설 트랙 (124 BPM · 발라드/코러스/솔로)", ("demo_band", None))
-        if self.has_bundled_real_mp4s:
-            self.cmb_audio_src.addItem("🔇 오디오 분석 끔 (메타데이터 전용)", ("off", None))
         self.cmb_audio_src.blockSignals(False)
 
+    def _refresh_audio_devices(self) -> None:
+        self.discovered_audio_devices = discover_audio_input_devices()
+        self.discovered_audio_outputs = discover_audio_output_devices()
+        self._populate_audio_source_combo()
+        self._populate_audio_output_combo()
+        self._append_log(
+            f"🔄 오디오 장치 새로고침: 입력 {len(self.discovered_audio_devices)}개 / 출력 {len(self.discovered_audio_outputs)}개"
+        )
+
+    def _refresh_slot_audio_badges(self) -> None:
+        st = self.audio_ingestor.get_slot_audio_status()
+        tags = "  ".join(f"C{c}{'✅' if st.get(c) else '🔇'}" for c in range(1, 5))
+        self.lbl_follow_tracks.setText(f"🎬 송출(Program) 카메라 영상 오디오 자동 전환 (15ms 페이드) | {tags}")
+        lc = self.audio_ingestor.locked_audio_cam
+        lbl = self.audio_ingestor.get_slot_audio_label(lc) if st.get(lc) else (self.audio_ingestor.source_label if self.audio_ingestor.mode == "mp4_file" else "오디오 없음")
+        self.lbl_lock_audio_info.setText(f"CAM {lc} 고정 ({lbl[:30]})")
+
+    def _on_audio_routing_mode_clicked(self, routing_mode: str) -> None:
+        self.btn_aud_mode_follow.setChecked(routing_mode == "per_video_follow")
+        self.btn_aud_mode_lock.setChecked(routing_mode == "single_video_lock")
+        self.btn_aud_mode_mic.setChecked(routing_mode == "live_mic")
+
+        page_idx = {"per_video_follow": 0, "single_video_lock": 1, "live_mic": 2}.get(routing_mode, 1)
+        self.aud_mode_stack.setCurrentIndex(page_idx)
+
+        def _apply() -> None:
+            self.audio_ingestor.set_audio_routing_mode(routing_mode)
+            if routing_mode == "live_mic":
+                data = self.cmb_audio_src.currentData()
+                if data and data[0] == "live_device":
+                    self.audio_ingestor.start_live_device(int(data[1]), int(data[2]), str(data[3]))
+            self.audio.reset()
+            QTimer.singleShot(0, self._refresh_slot_audio_badges)
+
+        self.worker.post_command(_apply)
+        mode_names = {
+            "per_video_follow": "🎬 [각 영상 오디오 따라가기] 송출 카메라 전환 시 해당 영상 오디오로 자동 전환",
+            "single_video_lock": f"🔒 [한 영상 오디오 고정] CAM {self.audio_ingestor.locked_audio_cam} 오디오 고정 유지",
+            "live_mic": "🎙️ [외부 마이크 / 오디오 장치 지정] 아래 목록에서 입력 장치를 선택하세요",
+        }
+        self.lbl_audio_status.setText(mode_names.get(routing_mode, ""))
+        self._append_log(mode_names.get(routing_mode, f"오디오 모드: {routing_mode}"))
+
+    def _on_locked_audio_cam_clicked(self, cid: int) -> None:
+        for c, b in self.aud_lock_cam_btns.items():
+            b.blockSignals(True)
+            b.setChecked(c == cid)
+            b.blockSignals(False)
+
+        def _apply() -> None:
+            self.audio_ingestor.set_locked_audio_cam(cid)
+            self.audio_ingestor.set_audio_routing_mode("single_video_lock")
+            QTimer.singleShot(0, self._refresh_slot_audio_badges)
+
+        self.worker.post_command(_apply)
+        self._append_log(f"🔒 오디오 고정 영상을 [CAM {cid}](으)로 지정했습니다.")
+
+    def _load_demo_band_audio(self) -> None:
+        def _apply() -> None:
+            self.audio_ingestor.load_demo_band_track(bpm=124.0, duration_sec=60.0)
+            self.audio.reset()
+            QTimer.singleShot(0, lambda: self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}"))
+            QTimer.singleShot(0, self._refresh_slot_audio_badges)
+
+        self.worker.post_command(_apply)
+        self._append_log("🎸 내장 124 BPM 밴드 리허설 트랙을 로드했습니다.")
+
     def _auto_load_mp4_audio_for_current_mode(self) -> None:
-        candidates = [
-            Path("data/real_concert/source_live_concert_60s.mp4"),
-            Path(REAL_CONCERT_DEFAULT_FILES[1]),
-        ]
-        for p in candidates:
-            if p.exists():
-                ok = self.audio_ingestor.load_mp4_audio(p)
-                if ok:
-                    self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}")
-                    return
-        # Built-in sample MP4s are video-only: load synchronized 124 BPM band rehearsal track so DSP/VU work immediately
+        loaded_any = False
+        for cid, pstr in REAL_CONCERT_DEFAULT_FILES.items():
+            if Path(pstr).exists() and self.audio_ingestor.load_slot_audio(cid, pstr):
+                loaded_any = True
+        if loaded_any:
+            self._refresh_slot_audio_badges()
+            self.lbl_audio_status.setText("✅ 실제 공연 MP4 오디오 트랙을 자동 로드했습니다.")
+            return
+        src_p = Path("data/real_concert/source_live_concert_60s.mp4")
+        if src_p.exists() and self.audio_ingestor.load_mp4_audio(src_p):
+            self._refresh_slot_audio_badges()
+            self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}")
+            return
         self.audio_ingestor.load_demo_band_track(bpm=124.0, duration_sec=60.0)
+        self._refresh_slot_audio_badges()
         self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label} (MP4 무음 자동 대체)")
 
     def _on_audio_source_changed(self) -> None:
         data = self.cmb_audio_src.currentData()
-        if not data:
+        if not data or data[0] != "live_device":
             return
-        kind = data[0]
+
+        # Automatically switch UI to Mode 3 (`live_mic`) when user selects a microphone/audio device
+        self.btn_aud_mode_follow.setChecked(False)
+        self.btn_aud_mode_lock.setChecked(False)
+        self.btn_aud_mode_mic.setChecked(True)
+        self.aud_mode_stack.setCurrentIndex(2)
 
         def _apply() -> None:
-            if kind == "mp4_auto":
-                self._auto_load_mp4_audio_for_current_mode()
-            elif kind == "demo_band":
-                self.audio_ingestor.load_demo_band_track(bpm=124.0, duration_sec=60.0)
-                QTimer.singleShot(0, lambda: self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}"))
-            elif kind == "live_device":
-                ok = self.audio_ingestor.start_live_device(
-                    device_index=int(data[1]),
-                    channels=int(data[2]),
-                    device_name=str(data[3]),
-                )
-                msg = f"✅ {self.audio_ingestor.source_label}" if ok else f"⚠️ {self.audio_ingestor.last_error}"
-                QTimer.singleShot(0, lambda m=msg: self.lbl_audio_status.setText(m))
-            else:
-                self.audio_ingestor.set_off()
-                QTimer.singleShot(0, lambda: self.lbl_audio_status.setText("🔇 오디오 분석 꺼짐 (메타데이터 모드)"))
+            ok = self.audio_ingestor.start_live_device(
+                device_index=int(data[1]),
+                channels=int(data[2]),
+                device_name=str(data[3]),
+            )
+            msg = f"✅ {self.audio_ingestor.source_label}" if ok else f"⚠️ {self.audio_ingestor.last_error}"
+            QTimer.singleShot(0, lambda m=msg: self.lbl_audio_status.setText(m))
             self.audio.reset()
 
         self.worker.post_command(_apply)
-        self._append_log(f"🎙️ 오디오 소스 변경: {self.cmb_audio_src.currentText()}")
+        self._append_log(f"🎙️ 외부 마이크/오디오 장치 연결: {data[3]}")
 
     def _on_audio_offset_changed(self) -> None:
         ms = int(self.slider_audio_offset.value())
-        self.lbl_audio_offset.setText(f"싱크 보정: {ms:+d}ms")
+        self.lbl_audio_offset.setText(f"싱크 {ms:+d}ms")
         self.worker.post_command(lambda: self.audio_ingestor.set_sync_offset_ms(float(ms)))
 
     def _on_apply_asio_channel_map(self) -> None:
@@ -1732,8 +1885,29 @@ class OBSDirectorWindow(QMainWindow):
         cmb.insertItem(0, f"🎬 {Path(fpath).name}", ("custom_mp4", fpath))
         cmb.setCurrentIndex(0)
         cmb.blockSignals(False)
-        self.worker.post_command(lambda: self.ingestor.bind_camera_slot(cid, "video_file", file_path=fpath))
+        def _bind_video_and_audio() -> None:
+            self.ingestor.bind_camera_slot(cid, "video_file", file_path=fpath)
+            has_aud = self.audio_ingestor.load_slot_audio(cid, fpath)
+            QTimer.singleShot(0, self._refresh_slot_audio_badges)
+            if has_aud:
+                self.worker.log_event.emit(f"🎵 [CAM {cid}] 영상 오디오 트랙 자동 로드 완료 ({Path(fpath).name})")
+
+        self.worker.post_command(_bind_video_and_audio)
         self._append_log(f"📂 [CAM {cid}] 파일 지정: {Path(fpath).name}")
+
+    def _populate_atem_capture_combo(self) -> None:
+        self.cmb_atem_capture.blockSignals(True)
+        self.cmb_atem_capture.clear()
+        self.cmb_atem_capture.addItem("🖥️ ATEM HDMI 캡처보드 자동 감지", None)
+        best_idx = 0
+        for i, dev in enumerate(self.discovered_devices, start=1):
+            tag = "✅" if dev.device_role == "HDMI_MULTIVIEW_CAPTURE" else "🎥"
+            self.cmb_atem_capture.addItem(f"{tag} #{dev.index} {dev.friendly_name}", (dev.index, dev.friendly_name))
+            if dev.device_role == "HDMI_MULTIVIEW_CAPTURE" and best_idx == 0:
+                best_idx = i
+        if best_idx > 0:
+            self.cmb_atem_capture.setCurrentIndex(best_idx)
+        self.cmb_atem_capture.blockSignals(False)
 
     def _load_real_concert_mp4_preset(self) -> None:
         prepare_real_concert_4cam_mp4s("data/real_concert")
@@ -1746,13 +1920,50 @@ class OBSDirectorWindow(QMainWindow):
         self._append_log("🎸 실제 공연 1분 멀티캠 MP4 + 실음원 트랙을 일괄 배치했습니다.")
 
     def _load_atem_multiview_preset(self) -> None:
-        self.worker.post_command(lambda: self.ingestor.set_mode("multiview_crop"))
+        """
+        Binds CAM 1~4 to ATEM 10-Split Multiview ROI using the selected (or auto-detected)
+        live HDMI-USB capture board! Fixes the bug where `multiview_crop` ignored live capture cards.
+        """
+        sel = self.cmb_atem_capture.currentData() if hasattr(self, "cmb_atem_capture") else None
+
+        def _apply_atem_mv() -> None:
+            if sel is not None:
+                dev_idx, dev_name = int(sel[0]), str(sel[1])
+            else:
+                devs = WindowsDeviceManager.discover_all_video_devices(max_probe=6)
+                self.discovered_devices = devs
+                # Prefer HDMI capture cards, excluding ATEM USB-C single-Program webcam & vMix virtual cam
+                hdmi = next((d for d in devs if d.device_role == "HDMI_MULTIVIEW_CAPTURE"), None)
+                if hdmi is None:
+                    hdmi = next((d for d in devs if d.device_role not in ("ATEM_USB_PROGRAM", "OBS_VIRTUAL_CAM")), None)
+                if hdmi is not None:
+                    dev_idx, dev_name = hdmi.index, hdmi.friendly_name
+                else:
+                    dev_idx, dev_name = -1, ""
+
+            if dev_idx >= 0:
+                self.ingestor.set_mode("live_webcam", webcam_index=dev_idx)
+                for cid in range(1, 5):
+                    if cid in self.active_channels:
+                        self.ingestor.bind_camera_slot(
+                            cid, "multiview_roi", device_index=dev_idx, device_name=dev_name, multiview_slot=cid
+                        )
+                self.worker.log_event.emit(
+                    f"🖥️ [ATEM 라이브 멀티뷰 연결] 캡처보드 #{dev_idx} ({dev_name}) 1080p → 4카메라 0ms 동시 크롭 가동!"
+                )
+            else:
+                self.ingestor.set_mode("multiview_crop")
+                self.worker.log_event.emit(
+                    "ℹ️ 연결된 외부 HDMI 캡처보드가 감지되지 않아 ATEM 멀티뷰 파일/대기 모드로 설정했습니다. "
+                    "캡처보드를 연결한 뒤 [🔬 진단] 또는 [🖥️ ATEM 캡처 적용]을 다시 누르세요."
+                )
+
+        self.worker.post_command(_apply_atem_mv)
         for cid in range(1, 5):
             cmb = self.cam_source_combos[cid]
             cmb.blockSignals(True)
             cmb.setCurrentIndex(1 if cid in self.active_channels else cmb.count() - 1)
             cmb.blockSignals(False)
-        self._append_log("🖥️ ATEM 10분할 멀티뷰 자동 크롭 모드로 전환했습니다.")
 
     def _apply_cam_count_preset(self, active_cams: List[int], clicked_btn: QPushButton) -> None:
         for b in (self.btn_p2, self.btn_p3, self.btn_p4):
@@ -1917,6 +2128,7 @@ class OBSDirectorWindow(QMainWindow):
         def _bind_all() -> None:
             for idx, entry in enumerate(chosen, start=1):
                 self.ingestor.bind_camera_slot(idx, "video_file", file_path=entry["file_path"])
+                self.audio_ingestor.load_slot_audio(idx, entry["file_path"])
                 loaded_cids.append(idx)
                 try:
                     vmix_num_map[idx] = int(entry["input_number"])
@@ -1928,9 +2140,8 @@ class OBSDirectorWindow(QMainWindow):
             self.worker.active_channels = list(loaded_cids)
             self.worker.reset_wall_clock()
             self.ingestor.seek_frame(0)
-            # Auto-load real audio track from first preset video if present
-            if self.audio_ingestor.load_mp4_audio(chosen[0]["file_path"]):
-                QTimer.singleShot(0, lambda: self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}"))
+            QTimer.singleShot(0, self._refresh_slot_audio_badges)
+            QTimer.singleShot(0, lambda: self.lbl_audio_status.setText("✅ .vmix 프리셋 4개 영상 오디오 트랙 로드 완료"))
 
         self.worker.post_command(_bind_all)
         for idx, entry in enumerate(chosen, start=1):

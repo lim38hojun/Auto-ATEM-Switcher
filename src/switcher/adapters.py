@@ -13,6 +13,7 @@ Unifies three live broadcast production switchers behind a single interface (`Un
 
 from __future__ import annotations
 
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from typing import Dict, List, Optional, Tuple
@@ -91,6 +92,9 @@ class VMixHTTPAdapter:
         self.last_command: str = "vMix Standby (Not Connected)"
         self.discovered_inputs: List[VMixInputInfo] = []
         self.last_cam_positions_ms: Dict[int, float] = {}
+        self.last_cam_durations_ms: Dict[int, float] = {}
+        self.last_cam_states: Dict[int, str] = {}
+        self._last_poll_wall_time: float = 0.0
 
         # Change-only HTTP dispatch caches (eliminates 30Hz PreviewInput flooding!)
         self._last_sent_preview_input: Optional[int] = None
@@ -198,14 +202,21 @@ class VMixHTTPAdapter:
             raw_pgm, raw_pvw, inputs = self.parse_vmix_xml(resp.text)
             self.discovered_inputs = inputs
 
-            # Extract live position_ms for each mapped camera slot (only when running or duration > 0)
+            # Extract live position_ms, duration_ms, and Running/Paused state for each mapped camera slot
             by_num = {inp.number: inp for inp in inputs}
             cam_pos: Dict[int, float] = {}
+            cam_dur: Dict[int, float] = {}
+            cam_states: Dict[int, str] = {}
             for cid, vmix_num in self.input_map.items():
                 info = by_num.get(vmix_num)
                 if info is not None and info.duration_ms > 0:
                     cam_pos[cid] = info.position_ms
+                    cam_dur[cid] = info.duration_ms
+                    cam_states[cid] = info.state
             self.last_cam_positions_ms = cam_pos
+            self.last_cam_durations_ms = cam_dur
+            self.last_cam_states = cam_states
+            self._last_poll_wall_time = time.perf_counter()
 
             pgm_cam = self.vmix_input_to_cam(raw_pgm) or self.program_input
             pvw_cam = self.vmix_input_to_cam(raw_pvw) or self.preview_input
@@ -218,9 +229,33 @@ class VMixHTTPAdapter:
                 "preview_cam": pvw_cam,
                 "inputs": inputs,
                 "cam_positions_ms": cam_pos,
+                "cam_states": cam_states,
             }
         except Exception:
             return None
+
+    def get_interpolated_cam_positions_ms(self, now_wall: Optional[float] = None) -> Dict[int, float]:
+        """
+        Smoothly interpolates vMix `position(ms)` between 4Hz HTTP polls using monotonic wall clock
+        so video playback runs smoothly at 30/60fps without 250ms stair-step stuttering, while
+        freezing accurately whenever a vMix input's state is `Paused`.
+        """
+        if not self.last_cam_positions_ms:
+            return {}
+        now = time.perf_counter() if now_wall is None else float(now_wall)
+        dt_ms = max(0.0, min(1500.0, (now - self._last_poll_wall_time) * 1000.0)) if self._last_poll_wall_time > 0 else 0.0
+        out: Dict[int, float] = {}
+        for cid, base_ms in self.last_cam_positions_ms.items():
+            state = self.last_cam_states.get(cid, "Running")
+            dur = self.last_cam_durations_ms.get(cid, 0.0)
+            if state.lower() == "running":
+                pos = base_ms + dt_ms
+                if dur > 0.0:
+                    pos = pos % dur
+                out[cid] = pos
+            else:
+                out[cid] = base_ms
+        return out
 
     def fetch_inputs(self) -> List[VMixInputInfo]:
         """Refreshes and returns all vMix inputs discovered from `/api/` XML."""
@@ -484,7 +519,7 @@ class UnifiedSwitcherHub:
         return None
 
     def get_external_cam_positions_ms(self) -> Optional[Dict[int, float]]:
-        """Returns live per-camera playback timestamps (ms) from vMix when connected."""
+        """Returns smoothly interpolated per-camera playback timestamps (ms) from vMix when connected."""
         if self.vmix.connected and self.vmix.last_cam_positions_ms:
-            return dict(self.vmix.last_cam_positions_ms)
+            return self.vmix.get_interpolated_cam_positions_ms()
         return None

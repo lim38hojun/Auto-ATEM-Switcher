@@ -139,19 +139,28 @@ class DirectorWorkerThread(QThread):
 
                 prev_pgm = self.state_machine.program_cam
 
-                # 2. Wall-Clock + vMix position(ms) Synchronized Video & Audio Capture
+                # 2. Wall-Clock + Interpolated vMix position(ms) Synchronized Video & 3-Mode Audio Capture
                 ext_positions_ms = self.switcher_hub.get_external_cam_positions_ms()
                 channels, meta, _ = self.ingestor.read_next(
                     wall_time_sec=t,
                     external_positions_ms=ext_positions_ms,
                 )
-                # Use vMix playback timestamp if available for MP4 audio alignment too
+                per_cam_ts = (
+                    {cid: ms / 1000.0 for cid, ms in ext_positions_ms.items()}
+                    if ext_positions_ms
+                    else None
+                )
                 audio_t = t
-                if ext_positions_ms:
-                    first_ms = next(iter(ext_positions_ms.values()), None)
-                    if first_ms is not None and first_ms > 0:
-                        audio_t = first_ms / 1000.0
-                pcm_chunk = self.audio_ingestor.get_audio_chunk_at(audio_t, window_sec=0.064)
+                if per_cam_ts:
+                    first_t = per_cam_ts.get(self.state_machine.program_cam) or next(iter(per_cam_ts.values()), t)
+                    if first_t >= 0.0:
+                        audio_t = first_t
+                pcm_chunk = self.audio_ingestor.get_audio_chunk_at(
+                    audio_t,
+                    window_sec=0.064,
+                    active_program_cam=self.state_machine.program_cam,
+                    per_cam_timestamps=per_cam_ts,
+                )
                 self.audio_ingestor.feed_monitor_output(pcm_chunk, step_sec=frame_period)
 
                 # 3. Real-Time Audio DSP (or Synthetic Metadata Fallback)
