@@ -1,43 +1,44 @@
 """
-Clean, Uncluttered OBS Studio-Style Local AI Broadcast Director (`src/desktop_app.py`).
+Pro Band Concert Broadcast Cockpit (`src/desktop_app.py`).
 
-Key UX & Technical Features:
-  1. Starts in calm STANDBY (OFF) mode (`system_running = False`):
-     No video plays until the user clicks `[▶ 시스템 시작 (ON)]`.
-  2. Fixed Qt Scrollbar Top-Alignment & Scroll-Preserving Log Engine:
-     - Explicit `QScrollBar:vertical` / `QScrollBar:horizontal` stylesheet with zero-height
-       `add-line`/`sub-line` subcontrols so the scrollbar thumb never sinks or wraps at the top.
-     - `set_text_at_top()` and `append_log_preserving_scroll()` ensure that when a scrollbar is at
-       the top (`value == 0`), the page stays strictly at the top and never jumps down and back up.
-  3. Tempo Control with Presets + Direct 0.1s Slider Bars (`min_hold_sec` & `max_hold_sec`):
-     - Keeps the 3 style preset buttons (`차분하게`, `표준 공연`, `역동적`) AND provides two interactive
-       horizontal sliders to directly control minimum hold seconds (`0.5~10.0초`) and maximum
-       rotation seconds (`2.0~20.0초`).
-  4. ATEM Mini Pro Smooth Transitions (`MIX`, `DIP`, `WIPE`, `DVE`) & Hardware Functions (`PiP`, `FTB`, `AFV`):
-     - Directly drives `PyATEMMax` hardware commands (`execAutoME`, `setTransitionStyle`, `setTransitionMixRate`,
-       `setKeyerOnAirEnabled`, `execFadeToBlackME`, `setAudioMixerInputMixOption`) and simultaneously renders
-       30fps smooth transitions (`MIX` dissolve, `DIP`, `WIPE`, `DVE` push), `PiP`, and `FTB` on the local
-       Program monitor.
+ATEM Software Control + vMix Hybrid Zero-Scroll Native PyQt5 Studio UI:
+  - Multithreaded Worker Engine (`DirectorWorkerThread`): zero GUI freezing during capture,
+    YuNet ONNX inference, Real-Time Audio DSP, or ATEM/vMix/OBS network I/O.
+  - High-Visibility Broadcast Cockpit:
+      1. Top Master Status & Telemetry Bar (ON AIR/STANDBY, Dry-Run Rehearsal Mode, Switcher
+         LED, Live BPM + Beat Pulse LED, Song Section Badge, Latency ms).
+      2. Dual Broadcast Monitors (PREVIEW Green Tally + PROGRAM Red Tally Clean Feed with
+         optional AI HUD toggle) + ATEM Center Transition Column (Interactive Vertical T-Bar,
+         CUT / AUTO, MIX/DIP/WIPE/DVE, PiP / DSK / FTB) + Broadcast Stereo Master VU Meter.
+      3. 4-Channel vMix/ATEM Multiview Camera Grid with Role Profiles (`WIDE`, `VOCAL`,
+         `INSTRUMENT`, `DRUM`, `ROAMING`), 3-Metric Mini Bars (Framing/Motion/Audio),
+         one-click Pin/Lock (`📌`) & Exclude/Mute (`🚫`), and click-to-Preview / dblclick-to-CUT.
+      4. Bottom ATEM M/E Bus Deck (Red Program Row + Green Preview Row + Keyboard Shortcuts)
+         paired with a Zero-Scroll 4-Tab Studio Control Dock (`연출/장르`, `오디오/채널매핑`,
+         `스위처 ATEM·vMix·OBS`, `로그/벤치마크`).
 """
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+
 import cv2
 import numpy as np
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QFont, QImage, QPixmap, QTextCursor
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QFont, QImage, QKeySequence, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
-    QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -45,9 +46,11 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QProgressBar,
     QPushButton,
-    QScrollArea,
+    QShortcut,
     QSizePolicy,
     QSlider,
+    QSpinBox,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -56,134 +59,71 @@ from PyQt5.QtWidgets import (
 from scripts.download_real_concert_cams import prepare_real_concert_4cam_mp4s
 from scripts.generate_synthetic_scene import FPS, generate_synthetic_dataset
 from src.atem.controller import ATEMController
-from src.atem.verifier import ATEMSignalVerifier
+from src.capture.audio_ingestor import (
+    AudioDeviceInfo,
+    AudioIngestor,
+    AudioOutputDeviceInfo,
+    discover_audio_input_devices,
+    discover_audio_output_devices,
+)
 from src.capture.device_manager import VideoHardwareDevice, WindowsDeviceManager
 from src.capture.ingestor import REAL_CONCERT_DEFAULT_FILES, MultiCamIngestor
-from src.engine.state_machine import BroadcastStateMachine
+from src.core.worker_engine import DirectorWorkerThread, FramePacket
+from src.engine.state_machine import BroadcastStateMachine, GENRE_PRESETS
 from src.pipeline.audio_analyzer import AudioAnalyzer
-from src.pipeline.vision_scorer import ChannelMetrics, VisionScorer
+from src.pipeline.vision_scorer import (
+    CAMERA_ROLE_LABELS_KR,
+    CAMERA_ROLES,
+    DEFAULT_CAMERA_ROLES,
+    ChannelMetrics,
+    VisionScorer,
+)
 from src.server.app import run_full_scene_benchmark
+from src.switcher.adapters import UnifiedSwitcherHub
+from src.ui.audio_meter import StereoVUMeterWidget
+from src.ui.dialogs import (
+    ATEMVerificationDialog,
+    ConnectionGuideDialog,
+    DependencyInstallDialog,
+    GLOBAL_SCROLLBAR_CSS,
+    ShortcutHelpDialog,
+    append_log_preserving_scroll,
+    set_text_at_top,
+)
+from src.ui.program_popout import CleanProgramPopoutWindow
+from src.ui.tbar_widget import ATEMTBarWidget
 from src.utils.dependency_manager import DependencyManager
 
+# Exact 16:9 broadcast monitor dimensions (zero aspect-ratio distortion)
+PVW_W, PVW_H = 384, 216
+PGM_W, PGM_H = 384, 216
+CAM_UI_W, CAM_UI_H = 320, 180
+
 
 # =============================================================================
-# Global Scrollbar & UI Helpers (Fixes Windows Qt5 Scrollbar Top-Jump Glitch)
+# Frame Conversion & Real-Time ATEM Program Transition Composite Renderer
 # =============================================================================
 
-GLOBAL_SCROLLBAR_CSS = """
-QScrollBar:vertical {
-    background-color: #14161b;
-    width: 12px;
-    margin: 0px 0px 0px 0px;
-    border: 1px solid #282c37;
-    border-radius: 6px;
-}
-QScrollBar::handle:vertical {
-    background-color: #475569;
-    min-height: 32px;
-    border-radius: 5px;
-    margin: 1px;
-}
-QScrollBar::handle:vertical:hover {
-    background-color: #60a5fa;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-    width: 0px;
-    border: none;
-    background: none;
-    subcontrol-origin: margin;
-}
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-    background: none;
-}
-QScrollBar:horizontal {
-    background-color: #14161b;
-    height: 12px;
-    margin: 0px 0px 0px 0px;
-    border: 1px solid #282c37;
-    border-radius: 6px;
-}
-QScrollBar::handle:horizontal {
-    background-color: #475569;
-    min-width: 32px;
-    border-radius: 5px;
-    margin: 1px;
-}
-QScrollBar::handle:horizontal:hover {
-    background-color: #60a5fa;
-}
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
-    width: 0px;
-    height: 0px;
-    border: none;
-    background: none;
-    subcontrol-origin: margin;
-}
-QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
-    background: none;
-}
-QSlider::groove:horizontal {
-    border: 1px solid #323746;
-    height: 6px;
-    background: #14161b;
-    border-radius: 3px;
-}
-QSlider::sub-page:horizontal {
-    background: #3b82f6;
-    border-radius: 3px;
-}
-QSlider::handle:horizontal {
-    background: #60a5fa;
-    border: 1px solid #eff6ff;
-    width: 15px;
-    margin: -5px 0;
-    border-radius: 7px;
-}
-QSlider::handle:horizontal:hover {
-    background: #93c5fd;
-}
-"""
 
-
-def set_text_at_top(text_edit: QTextEdit, content: str) -> None:
-    """Sets plain text on `text_edit` and guarantees cursor and scrollbar start strictly at the top (0)."""
-    text_edit.setPlainText(content)
-    cursor = text_edit.textCursor()
-    cursor.movePosition(QTextCursor.Start)
-    text_edit.setTextCursor(cursor)
-    bar = text_edit.verticalScrollBar()
-    bar.setValue(0)
-    QTimer.singleShot(0, lambda: bar.setValue(0))
-
-
-def append_log_preserving_scroll(text_edit: QTextEdit, line: str) -> None:
-    """
-    Inserts a new log line at the bottom of `text_edit` WITHOUT moving the active viewport
-    cursor or hijacking the scrollbar when the user has scrolled to the top (`value == 0`).
-    """
-    bar = text_edit.verticalScrollBar()
-    prev_val = bar.value()
-    prev_max = bar.maximum()
-    # Only auto-scroll if user was already near the very bottom AND not holding the top (0)
-    was_at_bottom = (prev_max > 0) and (prev_val >= prev_max - 12)
-
-    doc = text_edit.document()
-    cursor = QTextCursor(doc)
-    cursor.movePosition(QTextCursor.End)
-    if doc.characterCount() > 1:
-        cursor.insertText("\n" + line)
+def bgr_to_qpixmap(bgr: np.ndarray, width: int, height: int, keep_aspect: bool = True) -> QPixmap:
+    """Converts BGR ndarray to QPixmap, preserving exact aspect ratio (letterbox/pillarbox) by default."""
+    if not keep_aspect:
+        resized = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_AREA)
     else:
-        cursor.insertText(line)
-
-    if was_at_bottom:
-        bar.setValue(bar.maximum())
-    else:
-        bar.setValue(prev_val)
-
-
-def bgr_to_qpixmap(bgr: np.ndarray, width: int, height: int) -> QPixmap:
-    resized = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_AREA)
+        src_h, src_w = bgr.shape[:2]
+        scale = min(width / float(max(1, src_w)), height / float(max(1, src_h)))
+        dst_w = max(1, int(round(src_w * scale)))
+        dst_h = max(1, int(round(src_h * scale)))
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        scaled = cv2.resize(bgr, (dst_w, dst_h), interpolation=interp)
+        if dst_w == width and dst_h == height:
+            resized = scaled
+        else:
+            resized = np.zeros((height, width, 3), dtype=np.uint8)
+            resized[:] = (14, 16, 22)
+            ox = (width - dst_w) // 2
+            oy = (height - dst_h) // 2
+            resized[oy : oy + dst_h, ox : ox + dst_w] = scaled
     rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
     h, w, ch = rgb.shape
     qimg = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888)
@@ -191,36 +131,36 @@ def bgr_to_qpixmap(bgr: np.ndarray, width: int, height: int) -> QPixmap:
 
 
 def make_standby_pixmap(width: int, height: int, title: str, subtitle: str) -> QPixmap:
-    """Renders a calm, uncluttered dark slate Standby screen when the system is OFF."""
+    """Renders a calm dark broadcast Standby monitor card."""
     canvas = np.zeros((height, width, 3), dtype=np.uint8)
-    canvas[:] = (22, 25, 33)
-    cv2.rectangle(canvas, (2, 2), (width - 3, height - 3), (48, 54, 68), 2)
+    canvas[:] = (18, 21, 29)
+    cv2.rectangle(canvas, (2, 2), (width - 3, height - 3), (44, 51, 66), 2)
 
-    cx, cy = width // 2, int(height * 0.40)
-    cv2.circle(canvas, (cx, cy), 22, (45, 52, 68), -1, cv2.LINE_AA)
-    cv2.circle(canvas, (cx, cy), 22, (85, 98, 125), 2, cv2.LINE_AA)
-    cv2.rectangle(canvas, (cx - 7, cy - 9), (cx - 2, cy + 9), (148, 163, 184), -1)
-    cv2.rectangle(canvas, (cx + 2, cy - 9), (cx + 7, cy + 9), (148, 163, 184), -1)
+    cx, cy = width // 2, int(height * 0.38)
+    cv2.circle(canvas, (cx, cy), 18, (38, 45, 60), -1, cv2.LINE_AA)
+    cv2.circle(canvas, (cx, cy), 18, (80, 96, 125), 2, cv2.LINE_AA)
+    cv2.rectangle(canvas, (cx - 6, cy - 7), (cx - 2, cy + 7), (148, 163, 184), -1)
+    cv2.rectangle(canvas, (cx + 2, cy - 7), (cx + 6, cy + 7), (148, 163, 184), -1)
 
-    t_size = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)[0]
+    t_size = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)[0]
     cv2.putText(
         canvas,
         title,
-        (max(10, (width - t_size[0]) // 2), int(height * 0.66)),
+        (max(8, (width - t_size[0]) // 2), int(height * 0.66)),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.58,
-        (180, 192, 210),
+        0.52,
+        (185, 198, 218),
         2,
         cv2.LINE_AA,
     )
-    s_size = cv2.getTextSize(subtitle, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)[0]
+    s_size = cv2.getTextSize(subtitle, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)[0]
     cv2.putText(
         canvas,
         subtitle,
-        (max(10, (width - s_size[0]) // 2), int(height * 0.80)),
+        (max(8, (width - s_size[0]) // 2), int(height * 0.81)),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.44,
-        (115, 128, 150),
+        0.40,
+        (110, 124, 148),
         1,
         cv2.LINE_AA,
     )
@@ -235,10 +175,11 @@ def render_atem_program_composite(
     pip_enabled: bool = False,
     pip_bgr: Optional[np.ndarray] = None,
     ftb_alpha: float = 0.0,
+    dsk_enabled: bool = False,
 ) -> np.ndarray:
     """
-    Renders real-time ATEM Mini Pro transition effects (`MIX`, `DIP`, `WIPE`, `DVE`)
-    plus Upstream Keyer Picture-in-Picture (`PiP`) and Fade-to-Black (`FTB`) at 30fps.
+    Renders real-time ATEM Mini Pro transition effects (`MIX`, `DIP`, `WIPE`, `DVE`),
+    Upstream Keyer Picture-in-Picture (`PiP`), Downstream Keyer (`DSK`), and Fade-to-Black (`FTB`).
     """
     h, w = to_bgr.shape[:2]
     alpha = max(0.0, min(1.0, float(progress)))
@@ -251,10 +192,8 @@ def render_atem_program_composite(
         st = style.upper()
 
         if st == "MIX":
-            # Smooth cross-dissolve overlap
             out = cv2.addWeighted(src_a, 1.0 - alpha, src_b, alpha, 0.0)
         elif st == "DIP":
-            # Dip through warm stage white flash at midpoint (alpha=0.5)
             dip_color = np.full_like(src_b, (235, 240, 250))
             if alpha < 0.5:
                 local_a = alpha * 2.0
@@ -263,13 +202,11 @@ def render_atem_program_composite(
                 local_a = (alpha - 0.5) * 2.0
                 out = cv2.addWeighted(dip_color, 1.0 - local_a, src_b, local_a, 0.0)
         elif st == "WIPE":
-            # Horizontal soft wipe with glowing border bar
             out = src_a.copy()
             split_x = max(1, min(w - 1, int(w * alpha)))
             out[:, :split_x] = src_b[:, :split_x]
             cv2.line(out, (split_x, 0), (split_x, h), (96, 165, 250), 3)
         elif st == "DVE":
-            # 3D Push-Slide effect (new camera slides in from right pushing old camera left)
             out = np.zeros_like(src_b)
             shift_x = max(1, min(w - 1, int(w * alpha)))
             out[:, : w - shift_x] = src_a[:, shift_x:]
@@ -278,41 +215,49 @@ def render_atem_program_composite(
         else:
             out = cv2.addWeighted(src_a, 1.0 - alpha, src_b, alpha, 0.0)
 
-        # Overlay subtle badge showing active smooth transition
-        cv2.rectangle(out, (w - 225, 10), (w - 10, 38), (30, 58, 138), -1)
+        cv2.rectangle(out, (w - 205, 8), (w - 8, 34), (30, 58, 138), -1)
         cv2.putText(
             out,
             f"ATEM {st} ({int(alpha * 100)}%)",
-            (w - 215, 30),
+            (w - 196, 26),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.50,
+            0.46,
             (255, 255, 255),
             2,
             cv2.LINE_AA,
         )
 
-    # Upstream Keyer 0 DVE Picture-in-Picture (PiP) overlay in bottom-right corner
+    # Upstream Keyer 0 DVE Picture-in-Picture (PiP)
     if pip_enabled and pip_bgr is not None:
         pw, ph = int(w * 0.30), int(h * 0.30)
-        px, py = w - pw - 14, h - ph - 14
+        px, py = w - pw - 12, h - ph - 12
         pip_small = cv2.resize(pip_bgr, (pw, ph), interpolation=cv2.INTER_AREA)
         out[py : py + ph, px : px + pw] = pip_small
         cv2.rectangle(out, (px, py), (px + pw, py + ph), (96, 165, 250), 2)
-        cv2.rectangle(out, (px, py), (px + 74, py + 20), (37, 99, 235), -1)
-        cv2.putText(out, "ATEM PiP", (px + 6, py + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.rectangle(out, (px, py), (px + 70, py + 19), (37, 99, 235), -1)
+        cv2.putText(out, "ATEM PiP", (px + 5, py + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
 
-    # Fade-to-Black (FTB) overlay
+    # Downstream Keyer 0 (DSK Band Lower Third / Bug)
+    if dsk_enabled:
+        overlay = out.copy()
+        cv2.rectangle(overlay, (14, h - 54), (270, h - 14), (15, 23, 42), -1)
+        cv2.addWeighted(overlay, 0.78, out, 0.22, 0, out)
+        cv2.rectangle(out, (14, h - 54), (20, h - 14), (229, 37, 42), -1)
+        cv2.putText(out, "LIVE CONCERT", (28, h - 36), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(out, "ATEM DSK0 ON AIR", (28, h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (148, 163, 184), 1, cv2.LINE_AA)
+
+    # Fade-to-Black (FTB)
     if ftb_alpha > 0.01:
         black = np.zeros_like(out)
         out = cv2.addWeighted(out, 1.0 - ftb_alpha, black, ftb_alpha, 0.0)
         if ftb_alpha > 0.4:
             cv2.putText(
                 out,
-                "ATEM FADE TO BLACK (FTB ON AIR)",
-                (int(w * 0.22), int(h * 0.52)),
+                "FADE TO BLACK (FTB ON AIR)",
+                (int(w * 0.24), int(h * 0.52)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.58,
-                (90, 100, 125),
+                0.56,
+                (110, 120, 145),
                 2,
                 cv2.LINE_AA,
             )
@@ -326,1017 +271,1410 @@ def draw_friendly_camera_hud(
     is_program: bool,
     is_preview: bool,
     solo_active: bool,
+    show_overlay: bool = True,
+    is_locked: bool = False,
+    is_excluded: bool = False,
 ) -> np.ndarray:
     vis = frame_bgr.copy()
     h, w = vis.shape[:2]
 
     if not getattr(metric, "enabled", True) or not getattr(metric, "has_signal", True):
-        vis[:] = (22, 24, 30)
+        vis[:] = (18, 21, 28)
         cv2.rectangle(vis, (3, 3), (w - 4, h - 4), (55, 62, 78), 2)
         cv2.putText(
             vis,
-            f"CAM {metric.cam_id} - OFF",
-            (int(w * 0.34), int(h * 0.52)),
+            f"CAM {metric.cam_id} - NO SIGNAL / OFF",
+            (int(w * 0.24), int(h * 0.52)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.70,
+            0.62,
             (130, 140, 160),
             2,
             cv2.LINE_AA,
         )
         return vis
 
-    bx, by, bw, bh = metric.subject_bbox
-    box_col = (50, 50, 235) if metric.is_blurry else ((30, 185, 255) if solo_active else (65, 220, 110))
-    cv2.rectangle(vis, (bx, by), (bx + bw, by + bh), box_col, 2)
+    if show_overlay:
+        bx, by, bw, bh = metric.subject_bbox
+        box_col = (
+            (50, 50, 235)
+            if metric.is_blurry
+            else (
+                (25, 165, 245)
+                if getattr(metric, "is_panning", False)
+                else ((30, 185, 255) if solo_active else (65, 220, 110))
+            )
+        )
+        if bw > 4 and bh > 4:
+            cv2.rectangle(vis, (bx, by), (bx + bw, by + bh), box_col, 2)
 
-    if metric.is_blurry:
-        cv2.rectangle(vis, (10, 10), (235, 40), (35, 35, 215), -1)
-        cv2.putText(vis, "BLUR / SHAKE (SKIP)", (18, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2, cv2.LINE_AA)
-    elif solo_active:
-        cv2.rectangle(vis, (10, 10), (210, 40), (195, 105, 20), -1)
-        cv2.putText(vis, "SOLO HIGHLIGHT", (18, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2, cv2.LINE_AA)
+        if is_excluded:
+            cv2.rectangle(vis, (8, 8), (185, 34), (71, 85, 105), -1)
+            cv2.putText(vis, "EXCLUDED (MUTED)", (14, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        elif is_locked:
+            cv2.rectangle(vis, (8, 8), (165, 34), (37, 99, 235), -1)
+            cv2.putText(vis, "PINNED (LOCKED)", (14, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        elif metric.is_blurry:
+            cv2.rectangle(vis, (8, 8), (210, 34), (35, 35, 215), -1)
+            cv2.putText(vis, "BLUR / SHAKE (SKIP)", (14, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 2, cv2.LINE_AA)
+        elif getattr(metric, "is_panning", False):
+            cv2.rectangle(vis, (8, 8), (215, 34), (15, 130, 215), -1)
+            cv2.putText(vis, "CAMERA PANNING...", (14, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 2, cv2.LINE_AA)
+        elif solo_active:
+            cv2.rectangle(vis, (8, 8), (195, 34), (195, 105, 20), -1)
+            cv2.putText(vis, "SOLO HIGHLIGHT", (14, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 2, cv2.LINE_AA)
+
+        # Compact bottom role + score bar on multiview card
+        role_txt = getattr(metric, "camera_role", "WIDE")
+        score_100 = int(round(metric.composite_score * 100))
+        cv2.rectangle(vis, (6, h - 28), (185, h - 6), (14, 17, 24), -1)
+        cv2.putText(
+            vis,
+            f"CAM {metric.cam_id} [{role_txt}] {score_100}",
+            (12, h - 12),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (235, 240, 250),
+            1,
+            cv2.LINE_AA,
+        )
 
     if is_program:
-        cv2.rectangle(vis, (3, 3), (w - 4, h - 4), (45, 45, 240), 7)
+        cv2.rectangle(vis, (2, 2), (w - 3, h - 3), (42, 37, 229), 6)
     elif is_preview:
-        cv2.rectangle(vis, (3, 3), (w - 4, h - 4), (55, 210, 85), 5)
+        cv2.rectangle(vis, (2, 2), (w - 3, h - 3), (94, 197, 34), 4)
 
     return vis
 
 
-# =============================================================================
-# Scrollable, Top-Aligned Dialogs
-# =============================================================================
+class ClickableVideoLabel(QLabel):
+    """Clickable video monitor: single click selects Preview, double click triggers direct CUT."""
 
+    clicked = pyqtSignal(int)
+    double_clicked = pyqtSignal(int)
 
-class DependencyInstallDialog(QDialog):
-    """One-click Pip Package Status & Automatic Installer Dialog with Top-Aligned Scrollbar."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, cam_id: int, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("📦 필수 모듈(PyATEMMax 등) 점검 및 원클릭 자동 설치")
-        self.resize(680, 480)
-        self.setStyleSheet(
-            """
-            QDialog { background-color: #1a1d24; color: #eceff4; font-family: 'Malgun Gothic', sans-serif; }
-            QLabel { font-size: 13px; }
-            QTextEdit { background-color: #111318; border: 1px solid #2e3440; border-radius: 6px; padding: 8px; font-family: Consolas, 'Malgun Gothic', monospace; font-size: 12px; color: #e2e8f0; }
-            QPushButton { background-color: #2563eb; color: white; border: none; border-radius: 6px; padding: 9px 18px; font-weight: bold; font-size: 13px; }
-            QPushButton:hover { background-color: #1d4ed8; }
-            """
-            + GLOBAL_SCROLLBAR_CSS
-        )
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        self.cam_id = cam_id
+        self.setCursor(Qt.PointingHandCursor)
 
-        title = QLabel("📦 ATEM 하드웨어 제어 및 영상 분석 필수 모듈(pip) 점검")
-        title.setFont(QFont("Malgun Gothic", 14, QFont.Bold))
-        title.setStyleSheet("color: #60a5fa;")
-        title.setWordWrap(True)
-        layout.addWidget(title)
+    def mousePressEvent(self, event) -> None:  # type: ignore
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.cam_id)
 
-        desc = QLabel(
-            "실제 ATEM Mini Pro 스위처를 랜선(UDP)으로 제어하려면 'PyATEMMax' 모듈이 필요합니다. "
-            "아래에서 설치 여부를 확인하고, 미설치된 항목이 있다면 [⚡ 누락된 모듈 지금 자동 설치하기] 버튼만 누르세요."
-        )
-        desc.setWordWrap(True)
-        desc.setStyleSheet("color: #cbd5e1; line-height: 1.5;")
-        layout.addWidget(desc)
-
-        self.txt_status = QTextEdit()
-        self.txt_status.setReadOnly(True)
-        self.txt_status.setLineWrapMode(QTextEdit.WidgetWidth)
-        layout.addWidget(self.txt_status, stretch=1)
-
-        btn_row = QHBoxLayout()
-        self.btn_install = QPushButton("⚡ 누락된 모듈(PyATEMMax 포함) 지금 자동 설치하기 (pip install)")
-        self.btn_install.setStyleSheet("background-color: #16a34a;")
-        self.btn_install.clicked.connect(self._run_auto_install)
-        btn_row.addWidget(self.btn_install)
-
-        btn_close = QPushButton("닫기")
-        btn_close.setStyleSheet("background-color: #475569;")
-        btn_close.clicked.connect(self.accept)
-        btn_row.addWidget(btn_close)
-        layout.addLayout(btn_row)
-
-        self._refresh_status()
-
-    def showEvent(self, event) -> None:  # type: ignore
-        super().showEvent(event)
-        self.txt_status.verticalScrollBar().setValue(0)
-
-    def _refresh_status(self) -> None:
-        pkgs = DependencyManager.check_all_packages()
-        missing = [p.pip_name for p in pkgs if not p.installed]
-
-        lines: List[str] = ["[필수 Python 패키지 설치 현황]\n"]
-        for p in pkgs:
-            mark = "✅ 설치 완료" if p.installed else "❌ 미설치 (자동 설치 대상)"
-            lines.append(f"• {p.pip_name} ({mark} | 버전: {p.version})\n   ↳ 역할: {p.description_kr}\n")
-
-        if not missing:
-            lines.append("🎉 모든 필수 모듈(PyATEMMax 포함)이 완벽하게 설치되어 있습니다!")
-            self.btn_install.setText("✅ 모든 필수 모듈 설치 완료 (재점검하기)")
-            self.btn_install.setStyleSheet("background-color: #2563eb;")
-        else:
-            lines.append(f"⚠️ 미설치 항목 발견: {', '.join(missing)} — 아래 초록색 버튼을 누르면 자동으로 설치됩니다.")
-            self.btn_install.setText(f"⚡ 미설치 모듈({', '.join(missing)}) 지금 자동 설치하기")
-            self.btn_install.setStyleSheet("background-color: #16a34a;")
-
-        set_text_at_top(self.txt_status, "\n".join(lines))
-
-    def _run_auto_install(self) -> None:
-        missing = [p.pip_name for p in DependencyManager.get_missing_packages()]
-        target_list = missing if missing else ["PyATEMMax"]
-        append_log_preserving_scroll(
-            self.txt_status, f"\n⏳ 자동 설치 진행 중: pip install {' '.join(target_list)} ...\n잠시만 기다려 주세요..."
-        )
-        QApplication.processEvents()
-
-        ok, out_log = DependencyManager.install_packages(target_list)
-        self._refresh_status()
-        append_log_preserving_scroll(self.txt_status, "\n[pip 실행 상세 로그]\n" + out_log)
-
-
-class ConnectionGuideDialog(QDialog):
-    """Scrollable, Top-Aligned Step-by-Step Connection Guide Dialog."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("❓ 초보자를 위한 카메라 & OBS Studio 연결 안내서")
-        self.resize(740, 560)
-        self.setStyleSheet(
-            """
-            QDialog { background-color: #1a1d24; color: #eceff4; font-family: 'Malgun Gothic', sans-serif; }
-            QScrollArea { border: none; background-color: transparent; }
-            QGroupBox { background-color: #242834; border: 1px solid #3b4254; border-radius: 8px; margin-top: 12px; padding: 16px; font-weight: bold; color: #60a5fa; font-size: 13.5px; }
-            QLabel { font-size: 13px; color: #e2e8f0; }
-            QPushButton { background-color: #2563eb; color: white; border: none; border-radius: 6px; padding: 9px 22px; font-weight: bold; font-size: 13px; }
-            """
-            + GLOBAL_SCROLLBAR_CSS
-        )
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 16, 18, 16)
-        outer.setSpacing(12)
-
-        header = QLabel("🎥 OBS로 녹화·생방송하면서 AI 자동 화면전환 쓰는 방법")
-        header.setFont(QFont("Malgun Gothic", 15, QFont.Bold))
-        header.setStyleSheet("color: #60a5fa;")
-        header.setWordWrap(True)
-        outer.addWidget(header)
-
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        content = QWidget()
-        c_layout = QVBoxLayout(content)
-        c_layout.setContentsMargins(4, 4, 12, 4)
-        c_layout.setSpacing(14)
-
-        steps = [
-            (
-                "1단계: 필수 모듈(PyATEMMax) 원클릭 설치 확인",
-                "상단 바의 [✅ 필수 모듈(PyATEMMax)] 버튼을 눌러 통신 모듈이 설치되어 있는지 확인합니다. "
-                "설치되어 있지 않다면 버튼 한 번만 누르면 프로그램이 스스로 설치를 완료합니다.",
-            ),
-            (
-                "2단계: 카메라(2대, 3대 또는 4대)를 ATEM 스위처에 연결",
-                "가지고 계신 카메라(2대든 3대든 4대든 모두 가능)를 ATEM Mini Pro 뒷면 HDMI 1~4번 포트에 꽂으세요. "
-                "카메라가 꽂히지 않은 빈 포트는 우리 프로그램이 자동으로 감지하여 전환 대상에서 제외하므로 검은 화면으로 넘어가지 않습니다.",
-            ),
-            (
-                "3단계: OBS Studio에는 평소처럼 ATEM USB-C 선을 연결 (녹화/방송용)",
-                "ATEM 뒷면의 USB-C 케이블을 컴퓨터에 꽂으면 OBS Studio에서 'Blackmagic Design 웹캠'으로 인식됩니다. "
-                "OBS에서는 이 화면 하나만 띄워두고 평소처럼 녹화나 생방송을 진행하시면 됩니다.",
-            ),
-            (
-                "4단계: 부드러운 디졸브(MIX) / 와이프 / PiP 및 초 단위 템포 조절",
-                "하단 2번 패널에서 [최소 유지 시간 바]와 [최대 순환 시간 바]를 마우스로 움직여 원하는 초(0.1초 단위)로 템포를 직접 맞출 수 있으며, "
-                "ATEM의 [부드러운 디졸브(MIX)], [화면 밀기(WIPE)], [3D 슬라이드(DVE)], [화면 속 작은 화면(PiP)], [부드러운 암전(FTB)] 기능도 자체 제어할 수 있습니다.",
-            ),
-        ]
-
-        for step_title, step_body in steps:
-            box = QGroupBox(step_title)
-            bl = QVBoxLayout(box)
-            lbl = QLabel(step_body)
-            lbl.setWordWrap(True)
-            lbl.setStyleSheet("line-height: 1.6; padding-top: 4px;")
-            bl.addWidget(lbl)
-            c_layout.addWidget(box)
-
-        c_layout.addStretch()
-        self.scroll.setWidget(content)
-        outer.addWidget(self.scroll, stretch=1)
-
-        btn_close = QPushButton("확인했습니다 (창 닫기)")
-        btn_close.clicked.connect(self.accept)
-        outer.addWidget(btn_close, alignment=Qt.AlignRight)
-
-    def showEvent(self, event) -> None:  # type: ignore
-        super().showEvent(event)
-        self.scroll.verticalScrollBar().setValue(0)
-
-
-class ATEMVerificationDialog(QDialog):
-    """Scrollable, Top-Aligned ATEM Signal & Hardware Verification Dialog."""
-
-    def __init__(self, ingestor: MultiCamIngestor, active_channels: List[int], parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.ingestor = ingestor
-        self.active_channels = active_channels
-        self.setWindowTitle("🔬 ATEM 스위처 화면 수신 & 연결 장비 정식 진단")
-        self.resize(780, 560)
-        self.setStyleSheet(
-            """
-            QDialog { background-color: #1a1d24; color: #eceff4; font-family: 'Malgun Gothic', sans-serif; }
-            QTextEdit { background-color: #111318; border: 1px solid #2e3440; border-radius: 6px; padding: 10px; font-family: Consolas, 'Malgun Gothic', monospace; font-size: 12.5px; color: #e2e8f0; }
-            QPushButton { background-color: #2563eb; color: white; border: none; border-radius: 6px; padding: 8px 16px; font-weight: bold; }
-            """
-            + GLOBAL_SCROLLBAR_CSS
-        )
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
-
-        header = QLabel("🔬 ATEM 스위처 카메라 화면 수신 & 장비 연결 정식 진단")
-        header.setFont(QFont("Malgun Gothic", 14, QFont.Bold))
-        header.setStyleSheet("color: #60a5fa;")
-        header.setWordWrap(True)
-        layout.addWidget(header)
-
-        desc = QLabel(
-            "Windows DirectShow/WMI 정식 장치 탐색기로 연결된 캡처 장비의 실제 이름을 확인하고, "
-            "ATEM 10분할 멀티뷰의 카메라 1~4번 영역 분리 및 탈리(Tally) 불빛 루프백 반응이 정상인지 검증합니다."
-        )
-        desc.setWordWrap(True)
-        desc.setStyleSheet("color: #cbd5e1;")
-        layout.addWidget(desc)
-
-        self.report_box = QTextEdit()
-        self.report_box.setReadOnly(True)
-        self.report_box.setLineWrapMode(QTextEdit.WidgetWidth)
-        layout.addWidget(self.report_box, stretch=1)
-
-        btn_row = QHBoxLayout()
-        btn_rerun = QPushButton("🔄 정식 장비 탐색 & ATEM 수신 검증 다시 실행")
-        btn_rerun.clicked.connect(self.run_diagnostics)
-        btn_row.addWidget(btn_rerun)
-
-        btn_close = QPushButton("닫기")
-        btn_close.setStyleSheet("background-color: #475569;")
-        btn_close.clicked.connect(self.accept)
-        btn_row.addWidget(btn_close)
-        layout.addLayout(btn_row)
-
-        self.run_diagnostics()
-
-    def showEvent(self, event) -> None:  # type: ignore
-        super().showEvent(event)
-        self.report_box.verticalScrollBar().setValue(0)
-
-    def run_diagnostics(self) -> None:
-        lines: List[str] = []
-        lines.append("■ 1단계: Windows DirectShow / WMI 정식 비디오 캡처 장치 탐색")
-        lines.append("-" * 68)
-        devices = WindowsDeviceManager.discover_all_video_devices(max_probe=5)
-        if not devices:
-            lines.append("• 현재 물리적으로 연결된 외부 USB 캡처보드/웹캠이 없습니다.")
-            lines.append("• 캡처보드를 꽂거나 OBS에서 [가상 카메라 시작]을 누르면 이곳에 정식 장비명이 표시됩니다.")
-        else:
-            for d in devices:
-                avail = "사용 가능" if d.is_available else "OBS 등 다른 앱에서 사용 중"
-                lines.append(f"• 장치 #{d.index}: {d.friendly_name} ({d.resolution}, {d.fps}fps) [{avail}]")
-                lines.append(f"  ↳ 용도 안내: {d.role_label_kr}")
-
-        lines.append("\n■ 2단계: ATEM 멀티뷰 카메라(1~4번) 분리 & 능동형 탈리 루프백 검증")
-        lines.append("-" * 68)
-        ver = ATEMSignalVerifier.run_full_verification(self.ingestor, self.active_channels)
-        lines.append(f"• 기준 해상도: {ver['multiview_resolution']} | 활성 카메라: {ver['active_camera_count']}대 | 검증 시간: {ver['total_verification_ms']}ms\n")
-
-        for s in ver["slots"]:
-            pvw_ok = "통과(#00FF00 검출)" if s["green_tally_detected_on_pvw"] else "미검출"
-            pgm_ok = "통과(#FF0000 검출)" if s["red_tally_detected_on_pgm"] else "미검출"
-            lines.append(f"▶ [{s['cam_id']}번 카메라] 연결 소스: {s['source_desc']}")
-            lines.append(f"   - 크롭 해상도: {s['resolution']} | Preview 탈리: {pvw_ok} | Program 탈리: {pgm_ok}")
-            lines.append(f"   - 판정: {s['verdict_kr']}\n")
-
-        set_text_at_top(self.report_box, "\n".join(lines))
+    def mouseDoubleClickEvent(self, event) -> None:  # type: ignore
+        if event.button() == Qt.LeftButton:
+            self.double_clicked.emit(self.cam_id)
 
 
 # =============================================================================
-# Main Decluttered OBS Studio-Style Window
+# Main Zero-Scroll Broadcast Cockpit Window
 # =============================================================================
 
 
 class OBSDirectorWindow(QMainWindow):
-    """Spacious, clean OBS Studio-inspired local AI Broadcast Director with Standby OFF default."""
+    """ATEM Software Control + vMix Hybrid Zero-Scroll Local AI Broadcast Director."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("ATEM AI 방송 디렉터 — OBS 연동형 자동 카메라 스위처")
-        self.resize(1520, 950)
+        self.setWindowTitle("ATEM · OBS · vMix AI 방송 디렉터 — 프로 밴드공연 자동 카메라 스위처")
+        self.resize(1520, 910)
+        self.setMinimumSize(1340, 820)
         self.setStyleSheet(
             """
             QMainWindow, QWidget {
-                background-color: #181a20;
+                background-color: #12151c;
                 color: #e5e9f0;
                 font-family: 'Malgun Gothic', 'Segoe UI', sans-serif;
-                font-size: 12px;
-            }
-            QScrollArea {
-                border: none;
-                background-color: #181a20;
+                font-size: 11.5px;
             }
             QGroupBox {
-                background-color: #22252e;
-                border: 1px solid #323746;
-                border-radius: 8px;
-                margin-top: 10px;
-                padding: 12px 12px 10px 12px;
+                background-color: #1b1f2a;
+                border: 1px solid #2d3344;
+                border-radius: 7px;
+                margin-top: 8px;
+                padding: 8px 8px 6px 8px;
                 font-weight: bold;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
-                left: 12px;
-                padding: 2px 10px;
-                background-color: #2d3240;
+                left: 10px;
+                padding: 1px 8px;
+                background-color: #252b39;
                 border-radius: 4px;
-                color: #d8dee9;
+                color: #dbe4f0;
+                font-size: 11px;
             }
             QPushButton {
-                background-color: #2f3441;
-                border: 1px solid #434959;
-                border-radius: 6px;
-                padding: 6px 12px;
+                background-color: #272d3b;
+                border: 1px solid #3c4457;
+                border-radius: 5px;
+                padding: 4px 9px;
                 color: #eceff4;
                 font-weight: bold;
+                font-size: 11px;
             }
             QPushButton:hover {
-                background-color: #3f4658;
+                background-color: #353e52;
                 border-color: #60a5fa;
             }
             QPushButton:checked {
                 background-color: #2563eb;
-                border-color: #60a5fa;
+                border-color: #93c5fd;
                 color: #ffffff;
             }
-            QComboBox, QLineEdit {
-                background-color: #14161b;
-                border: 1px solid #3b4150;
-                border-radius: 5px;
-                padding: 5px 8px;
+            QComboBox, QLineEdit, QSpinBox {
+                background-color: #0f1218;
+                border: 1px solid #343b4c;
+                border-radius: 4px;
+                padding: 3px 6px;
                 color: #eceff4;
-                font-size: 11.5px;
+                font-size: 11px;
             }
             QProgressBar {
-                background-color: #14161b;
-                border: 1px solid #323746;
+                background-color: #0f1218;
+                border: 1px solid #2d3344;
                 border-radius: 4px;
                 text-align: center;
-                height: 14px;
-                font-size: 10.5px;
+                height: 13px;
+                font-size: 10px;
                 color: #ffffff;
             }
             QProgressBar::chunk {
                 background-color: #3b82f6;
                 border-radius: 3px;
             }
-            QTextEdit {
-                background-color: #13151a;
-                border: 1px solid #2d3240;
+            QTabWidget::pane {
+                border: 1px solid #2d3344;
+                background-color: #1b1f2a;
                 border-radius: 6px;
-                padding: 8px;
+                top: -1px;
+            }
+            QTabBar::tab {
+                background-color: #161922;
+                border: 1px solid #2d3344;
+                padding: 5px 12px;
+                border-top-left-radius: 5px;
+                border-top-right-radius: 5px;
+                color: #94a3b8;
+                font-weight: bold;
+            }
+            QTabBar::tab:selected {
+                background-color: #2563eb;
+                color: #ffffff;
+                border-color: #60a5fa;
+            }
+            QTextEdit {
+                background-color: #0f1218;
+                border: 1px solid #282e3d;
+                border-radius: 5px;
+                padding: 6px;
                 color: #d8dee9;
-                font-size: 12px;
+                font-family: Consolas, 'Malgun Gothic', monospace;
+                font-size: 11px;
             }
             """
             + GLOBAL_SCROLLBAR_CSS
         )
 
+        # In frozen standalone .exe mode (lean build without bundled mock MP4s), never generate/download mock videos!
+        self.is_frozen: bool = bool(getattr(sys, "frozen", False))
+        self.has_bundled_real_mp4s: bool = (not self.is_frozen) and all(
+            Path(p).exists() for p in REAL_CONCERT_DEFAULT_FILES.values()
+        )
         data_dir = Path("data/synthetic")
-        if not (data_dir / "cam1_wide.mp4").exists():
-            generate_synthetic_dataset(data_dir)
-        prepare_real_concert_4cam_mp4s("data/real_concert")
+        if not self.is_frozen:
+            if not (data_dir / "cam1_wide.mp4").exists():
+                try:
+                    generate_synthetic_dataset(data_dir)
+                except Exception:
+                    pass
+            if not self.has_bundled_real_mp4s:
+                try:
+                    prepare_real_concert_4cam_mp4s("data/real_concert")
+                    self.has_bundled_real_mp4s = all(Path(p).exists() for p in REAL_CONCERT_DEFAULT_FILES.values())
+                except Exception:
+                    self.has_bundled_real_mp4s = False
 
+        # Core Hardware Discovery & Engine Components
         self.discovered_devices: List[VideoHardwareDevice] = WindowsDeviceManager.discover_all_video_devices(max_probe=4)
+        self.discovered_audio_devices: List[AudioDeviceInfo] = discover_audio_input_devices()
+        self.discovered_audio_outputs: List[AudioOutputDeviceInfo] = discover_audio_output_devices()
         self.active_channels: List[int] = [1, 2, 3, 4]
-        self.ingestor = MultiCamIngestor(mode="real_concert_mp4", data_dir=data_dir, active_channels=self.active_channels)
-        self.scorer = VisionScorer()
+
+        initial_mode = "real_concert_mp4" if self.has_bundled_real_mp4s else "black_standby"
+        self.ingestor = MultiCamIngestor(
+            mode=initial_mode,
+            data_dir=data_dir,
+            active_channels=self.active_channels,
+            allow_synthetic_fallback=(not self.is_frozen),
+        )
+        self.audio_ingestor = AudioIngestor(sample_rate=48000)
+        self.scorer = VisionScorer(camera_roles=dict(DEFAULT_CAMERA_ROLES))
         self.audio = AudioAnalyzer()
         self.state_machine = BroadcastStateMachine()
         self.atem = ATEMController()
+        self.switcher_hub = UnifiedSwitcherHub(atem=self.atem)
 
-        # Start in calm STANDBY (OFF) mode by default
+        # Clean 16:9 Program Pop-out Window for vMix / OBS Window Capture
+        self.popout_win = CleanProgramPopoutWindow(self)
+
+        # Multithreaded Pipeline Worker
+        self.worker = DirectorWorkerThread(
+            ingestor=self.ingestor,
+            audio_ingestor=self.audio_ingestor,
+            scorer=self.scorer,
+            audio_analyzer=self.audio,
+            state_machine=self.state_machine,
+            switcher_hub=self.switcher_hub,
+            active_channels=self.active_channels,
+            target_fps=30.0,
+        )
+        self.worker.frame_ready.connect(self._on_frame_packet)
+        self.worker.log_event.connect(self._append_log)
+
+        # Runtime UI Visual State
         self.system_running: bool = False
-
-        # Real-time local transition animation state
+        self.show_pgm_hud: bool = False  # Clean Feed by default on Program monitor!
+        self.show_mv_hud: bool = True
         self.trans_from_cam: Optional[int] = None
         self.trans_style: str = "CUT"
         self.trans_start_wall: float = 0.0
+        self.manual_tbar_alpha: float = 0.0
         self.ftb_visual_alpha: float = 0.0
+        self._last_packet: Optional[FramePacket] = None
 
-        self._build_clean_ui()
-
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._tick_frame)
+        self._build_cockpit_ui()
+        self._setup_shortcuts()
         self._render_standby_screens()
         self._refresh_pip_button_badge()
 
-    def showEvent(self, event) -> None:  # type: ignore
-        super().showEvent(event)
-        # Ensure main window and log box scrollbars always start strictly at the top (0)
-        self.main_scroll.verticalScrollBar().setValue(0)
-        self.txt_friendly_log.verticalScrollBar().setValue(0)
+        # Auto-load real concert audio track only when dev MP4 samples are present; frozen .exe starts clean/silent
+        if self.has_bundled_real_mp4s:
+            self._auto_load_mp4_audio_for_current_mode()
+        else:
+            self.lbl_audio_status.setText("⬛ 대기 중 — 라이브 오디오 입력(HDMI/ASIO) 또는 MP4 파일 연결 시 실시간 분석")
 
-    def _build_clean_ui(self) -> None:
-        self.main_scroll = QScrollArea()
-        self.main_scroll.setWidgetResizable(True)
-        self.setCentralWidget(self.main_scroll)
+    def closeEvent(self, event) -> None:  # type: ignore
+        self.worker.stop_worker()
+        self.audio_ingestor.close()
+        self.ingestor.close()
+        if self.popout_win.isVisible():
+            self.popout_win.close()
+        super().closeEvent(event)
 
+    # =========================================================================
+    # Zero-Scroll 16:9 Broadcast Cockpit Layout
+    # =========================================================================
+
+    def _build_cockpit_ui(self) -> None:
         central = QWidget()
-        self.main_scroll.setWidget(central)
-        main_vbox = QVBoxLayout(central)
-        main_vbox.setContentsMargins(16, 12, 16, 12)
-        main_vbox.setSpacing(10)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 8, 10, 8)
+        root.setSpacing(6)
 
-        # =====================================================================
-        # 1. SPACIOUS TOP MASTER HEADER BAR
-        # =====================================================================
-        top_frame = QFrame()
-        top_frame.setStyleSheet(
-            "QFrame { background-color: #21242d; border: 1px solid #323746; border-radius: 8px; }"
-        )
-        top_hbox = QHBoxLayout(top_frame)
-        top_hbox.setContentsMargins(14, 9, 14, 9)
-        top_hbox.setSpacing(12)
+        # ---------------------------------------------------------------------
+        # ROW 1: TOP MASTER STATUS & TELEMETRY STRIP
+        # ---------------------------------------------------------------------
+        top_bar = QFrame()
+        top_bar.setFixedHeight(44)
+        top_bar.setStyleSheet("QFrame { background-color: #191d27; border: 1px solid #2d3344; border-radius: 7px; }")
+        th = QHBoxLayout(top_bar)
+        th.setContentsMargins(10, 4, 10, 4)
+        th.setSpacing(8)
 
-        self.btn_power = QPushButton("▶ 시스템 시작 (영상 수신 & AI 켜기)")
+        self.btn_power = QPushButton("▶ ON AIR 시작")
         self.btn_power.setCheckable(True)
-        self.btn_power.setChecked(False)
-        self.btn_power.setMinimumHeight(38)
-        self.btn_power.setMinimumWidth(235)
+        self.btn_power.setMinimumWidth(138)
+        self.btn_power.setFixedHeight(32)
         self.btn_power.setStyleSheet(
             """
-            QPushButton { background-color: #16a34a; border: 2px solid #4ade80; color: white; font-size: 13px; border-radius: 6px; padding: 6px 14px; }
+            QPushButton { background-color: #16a34a; border: 2px solid #4ade80; color: white; font-size: 12px; }
             QPushButton:hover { background-color: #15803d; }
             QPushButton:checked { background-color: #dc2626; border: 2px solid #f87171; color: white; }
             """
         )
         self.btn_power.clicked.connect(self._on_toggle_master_power)
-        top_hbox.addWidget(self.btn_power)
+        th.addWidget(self.btn_power)
 
-        self.lbl_master_status = QLabel(
-            "⏸ 현재 [대기 모드(OFF)]입니다. 카메라 대수나 전환 효과를 확인한 뒤 [▶ 시스템 시작]을 눌러주세요."
+        self.btn_dry_run = QPushButton("🛡️ 리허설 Dry-Run")
+        self.btn_dry_run.setCheckable(True)
+        self.btn_dry_run.setFixedHeight(30)
+        self.btn_dry_run.setToolTip("켜두면 실제 ATEM/vMix/OBS로 명령을 보내지 않고 AI 전환 판단만 안전하게 테스트합니다")
+        self.btn_dry_run.clicked.connect(self._on_toggle_dry_run)
+        th.addWidget(self.btn_dry_run)
+
+        self.lbl_switcher_pill = QLabel("● ATEM (Mock)")
+        self.lbl_switcher_pill.setStyleSheet(
+            "background-color: #1e293b; border: 1px solid #3b82f6; border-radius: 4px; padding: 3px 8px; color: #93c5fd; font-weight: bold;"
         )
-        self.lbl_master_status.setWordWrap(True)
+        th.addWidget(self.lbl_switcher_pill)
+
+        # Live BPM + Beat Pulse LED + Song Section Pill
+        self.lbl_bpm_pill = QLabel("🥁 -- BPM")
+        self.lbl_bpm_pill.setFixedWidth(98)
+        self.lbl_bpm_pill.setAlignment(Qt.AlignCenter)
+        self.lbl_bpm_pill.setStyleSheet(
+            "background-color: #141821; border: 1px solid #334155; border-radius: 4px; padding: 3px 6px; color: #cbd5e1; font-weight: bold;"
+        )
+        th.addWidget(self.lbl_bpm_pill)
+
+        self.lbl_section_pill = QLabel("SECTION: STANDBY")
+        self.lbl_section_pill.setFixedWidth(130)
+        self.lbl_section_pill.setAlignment(Qt.AlignCenter)
+        self.lbl_section_pill.setStyleSheet(
+            "background-color: #1e2433; border: 1px solid #475569; border-radius: 4px; padding: 3px 6px; color: #94a3b8; font-weight: bold;"
+        )
+        th.addWidget(self.lbl_section_pill)
+
+        self.lbl_master_status = QLabel("⏸ 대기 모드(OFF) — [▶ ON AIR 시작]을 누르면 멀티스레드 영상·오디오 분석이 가동됩니다.")
+        self.lbl_master_status.setStyleSheet("color: #cbd5e1; font-size: 11.5px;")
         self.lbl_master_status.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self.lbl_master_status.setStyleSheet("color: #cbd5e1; font-size: 12.5px;")
-        top_hbox.addWidget(self.lbl_master_status, stretch=1)
+        th.addWidget(self.lbl_master_status, stretch=1)
 
-        self.btn_pip = QPushButton("📦 필수 모듈(PyATEMMax) 점검 / 자동 설치")
-        self.btn_pip.setMinimumHeight(34)
+        self.btn_popout = QPushButton("📺 vMix Clean 출력창 (P)")
+        self.btn_popout.setCheckable(True)
+        self.btn_popout.setFixedHeight(28)
+        self.btn_popout.setStyleSheet("background-color: #0f766e; border-color: #2dd4bf; color: white;")
+        self.btn_popout.setToolTip("테두리·HUD 없는 순수 16:9 HD Clean Program 창을 열어 vMix / OBS Window Capture로 원본 비율 캡처")
+        self.btn_popout.clicked.connect(self._on_toggle_clean_popout)
+        th.addWidget(self.btn_popout)
+
+        self.btn_pip = QPushButton("📦 모듈")
+        self.btn_pip.setFixedHeight(28)
         self.btn_pip.clicked.connect(self._open_pip_installer)
-        top_hbox.addWidget(self.btn_pip)
+        th.addWidget(self.btn_pip)
 
-        btn_verify = QPushButton("🔬 ATEM 수신 진단")
-        btn_verify.setMinimumHeight(34)
+        btn_verify = QPushButton("🔬 진단")
+        btn_verify.setFixedHeight(28)
         btn_verify.clicked.connect(self._open_verification_wizard)
-        top_hbox.addWidget(btn_verify)
+        th.addWidget(btn_verify)
 
-        btn_help = QPushButton("❓ 연결 안내서")
-        btn_help.setMinimumHeight(34)
-        btn_help.setStyleSheet("background-color: #2563eb; color: white;")
-        btn_help.clicked.connect(lambda: ConnectionGuideDialog(self).exec_())
-        top_hbox.addWidget(btn_help)
+        btn_guide = QPushButton("❓ 연결·오디오 안내")
+        btn_guide.setFixedHeight(28)
+        btn_guide.setStyleSheet("background-color: #1d4ed8; border-color: #3b82f6; color: white;")
+        btn_guide.clicked.connect(lambda: ConnectionGuideDialog(self).exec_())
+        th.addWidget(btn_guide)
 
-        main_vbox.addWidget(top_frame)
+        btn_keys = QPushButton("⌨️ 단축키")
+        btn_keys.setFixedHeight(28)
+        btn_keys.clicked.connect(lambda: ShortcutHelpDialog(self).exec_())
+        th.addWidget(btn_keys)
 
-        # =====================================================================
-        # 2. OBS STUDIO MODE DUAL MONITORS + ATEM TRANSITION / HARDWARE CONTROLS
-        # =====================================================================
-        studio_hbox = QHBoxLayout()
-        studio_hbox.setSpacing(12)
+        root.addWidget(top_bar)
 
-        # Left Monitor: PREVIEW
-        pvw_box = QGroupBox("🟢 다음 대기 화면 (미리보기 / Preview)")
+        # ---------------------------------------------------------------------
+        # ROW 2: DUAL STUDIO MONITORS + ATEM T-BAR CENTER + MASTER VU METER
+        # ---------------------------------------------------------------------
+        studio_row = QHBoxLayout()
+        studio_row.setSpacing(8)
+
+        # Left: PREVIEW Monitor (Green Tally)
+        pvw_box = QGroupBox("🟢 PREVIEW (다음 대기 화면)")
         pvw_box.setStyleSheet("QGroupBox { border: 2px solid #22c55e; }")
-        pvw_layout = QVBoxLayout(pvw_box)
-        pvw_layout.setSpacing(6)
+        pvw_v = QVBoxLayout(pvw_box)
+        pvw_v.setContentsMargins(6, 10, 6, 6)
+        pvw_v.setSpacing(4)
         self.lbl_pvw_screen = QLabel()
-        self.lbl_pvw_screen.setFixedSize(455, 225)
+        self.lbl_pvw_screen.setFixedSize(PVW_W, PVW_H)
         self.lbl_pvw_screen.setAlignment(Qt.AlignCenter)
-        self.lbl_pvw_screen.setStyleSheet("background-color: #12141a; border-radius: 6px;")
-        pvw_layout.addWidget(self.lbl_pvw_screen, alignment=Qt.AlignCenter)
+        self.lbl_pvw_screen.setStyleSheet("background-color: #0e1016; border-radius: 5px;")
+        pvw_v.addWidget(self.lbl_pvw_screen, alignment=Qt.AlignCenter)
 
-        self.lbl_pvw_desc = QLabel("대기 중 — 시스템을 시작하면 AI가 준비한 다음 카메라 화면이 표시됩니다.")
-        self.lbl_pvw_desc.setWordWrap(True)
-        self.lbl_pvw_desc.setAlignment(Qt.AlignCenter)
-        self.lbl_pvw_desc.setStyleSheet("color: #4ade80; font-size: 12px; font-weight: bold;")
-        pvw_layout.addWidget(self.lbl_pvw_desc)
-        studio_hbox.addWidget(pvw_box, stretch=4)
+        pvw_info = QHBoxLayout()
+        self.lbl_pvw_desc = QLabel("대기 중 — 다음 추천 카메라 표시")
+        self.lbl_pvw_desc.setStyleSheet("color: #4ade80; font-weight: bold;")
+        pvw_info.addWidget(self.lbl_pvw_desc, stretch=1)
 
-        # Center Transition & ATEM Hardware Control Column
-        center_frame = QFrame()
-        center_frame.setFixedWidth(235)
-        center_frame.setStyleSheet("QFrame { background-color: #22252e; border: 1px solid #323746; border-radius: 8px; }")
-        center_vbox = QVBoxLayout(center_frame)
-        center_vbox.setContentsMargins(10, 10, 10, 10)
-        center_vbox.setSpacing(7)
+        self.btn_mv_hud = QPushButton("👁️ 멀티뷰 HUD")
+        self.btn_mv_hud.setCheckable(True)
+        self.btn_mv_hud.setChecked(True)
+        self.btn_mv_hud.setFixedHeight(22)
+        self.btn_mv_hud.clicked.connect(lambda: setattr(self, "show_mv_hud", self.btn_mv_hud.isChecked()))
+        pvw_info.addWidget(self.btn_mv_hud)
+        pvw_v.addLayout(pvw_info)
+        studio_row.addWidget(pvw_box, stretch=4)
 
-        self.btn_ai_toggle = QPushButton("🤖 AI 자동 화면전환 [켜짐 ON]")
+        # Center: ATEM Transition & Keyer Control Column (Vertical T-Bar + CUT/AUTO)
+        center = QFrame()
+        center.setFixedWidth(295)
+        center.setStyleSheet("QFrame { background-color: #1b1f2a; border: 1px solid #2d3344; border-radius: 7px; }")
+        cv = QVBoxLayout(center)
+        cv.setContentsMargins(8, 8, 8, 6)
+        cv.setSpacing(5)
+
+        ai_row = QHBoxLayout()
+        ai_row.setSpacing(4)
+        self.btn_ai_toggle = QPushButton("🤖 AI 자동 [ON]")
         self.btn_ai_toggle.setCheckable(True)
         self.btn_ai_toggle.setChecked(True)
-        self.btn_ai_toggle.setMinimumHeight(36)
+        self.btn_ai_toggle.setFixedHeight(30)
         self.btn_ai_toggle.setStyleSheet(
             """
-            QPushButton { background-color: #1d4ed8; border: 1px solid #60a5fa; color: white; font-size: 12px; border-radius: 6px; }
-            QPushButton:!checked { background-color: #3f4658; border: 1px solid #64748b; color: #cbd5e1; }
+            QPushButton { background-color: #1d4ed8; border: 1px solid #60a5fa; color: white; }
+            QPushButton:!checked { background-color: #334155; border: 1px solid #64748b; color: #cbd5e1; }
             """
         )
         self.btn_ai_toggle.clicked.connect(self._on_toggle_ai_director)
-        center_vbox.addWidget(self.btn_ai_toggle)
+        ai_row.addWidget(self.btn_ai_toggle, stretch=2)
 
-        cut_auto_row = QHBoxLayout()
-        cut_auto_row.setSpacing(6)
-        btn_cut_now = QPushButton("⚡ 즉각 CUT")
-        btn_cut_now.setToolTip("ATEM execCutME(0): 지연 없이 즉시 화면을 바꿉니다")
-        btn_cut_now.setMinimumHeight(34)
-        btn_cut_now.clicked.connect(lambda: self._manual_cut(self.state_machine.preview_cam, force_style="CUT"))
-        cut_auto_row.addWidget(btn_cut_now)
+        self.btn_pd_prio = QPushButton("🛡️ PD우선")
+        self.btn_pd_prio.setCheckable(True)
+        self.btn_pd_prio.setChecked(True)
+        self.btn_pd_prio.setFixedHeight(30)
+        self.btn_pd_prio.setToolTip("PD가 수동 전환 시 4초간 AI가 덮어쓰지 않도록 보호합니다")
+        self.btn_pd_prio.clicked.connect(self._on_toggle_pd_priority)
+        ai_row.addWidget(self.btn_pd_prio, stretch=1)
+        cv.addLayout(ai_row)
 
-        btn_auto_now = QPushButton("🌊 부드러운 AUTO")
-        btn_auto_now.setToolTip("ATEM execAutoME(0): 설정된 디졸브/와이프/DVE 효과로 부드럽게 전환합니다")
-        btn_auto_now.setMinimumHeight(34)
-        btn_auto_now.setStyleSheet("background-color: #0284c7; color: white;")
-        btn_auto_now.clicked.connect(lambda: self._manual_cut(self.state_machine.preview_cam, force_style="AUTO"))
-        cut_auto_row.addWidget(btn_auto_now)
-        center_vbox.addLayout(cut_auto_row)
+        # Middle section: T-Bar on left, CUT / AUTO / Style on right
+        tbar_row = QHBoxLayout()
+        tbar_row.setSpacing(8)
+        self.tbar = ATEMTBarWidget()
+        self.tbar.position_changed.connect(self._on_tbar_dragged)
+        self.tbar.transition_completed.connect(lambda: self._manual_cut(self.state_machine.preview_cam, force_style="AUTO"))
+        tbar_row.addWidget(self.tbar)
 
-        # ATEM Hardware Special Features (PiP, FTB, AFV)
-        hw_lbl = QLabel("🎛️ ATEM 본체 부가기능 제어:")
-        hw_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        center_vbox.addWidget(hw_lbl)
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(5)
 
+        cut_auto = QHBoxLayout()
+        cut_auto.setSpacing(5)
+        btn_cut = QPushButton("⚡ CUT\n(Space)")
+        btn_cut.setFixedHeight(44)
+        btn_cut.setStyleSheet("QPushButton { background-color: #b91c1c; border: 2px solid #f87171; color: white; font-size: 11.5px; } QPushButton:hover { background-color: #dc2626; }")
+        btn_cut.clicked.connect(lambda: self._manual_cut(self.state_machine.preview_cam, force_style="CUT"))
+        cut_auto.addWidget(btn_cut)
+
+        btn_auto = QPushButton("🌊 AUTO\n(Enter)")
+        btn_auto.setFixedHeight(44)
+        btn_auto.setStyleSheet("QPushButton { background-color: #0369a1; border: 2px solid #38bdf8; color: white; font-size: 11.5px; } QPushButton:hover { background-color: #0284c7; }")
+        btn_auto.clicked.connect(lambda: self._manual_cut(self.state_machine.preview_cam, force_style="AUTO"))
+        cut_auto.addWidget(btn_auto)
+        btn_col.addLayout(cut_auto)
+
+        self.cmb_trans_style = QComboBox()
+        self.cmb_trans_style.addItem("🤖 AI 자동 (긴급/박자=CUT · 일반=MIX)", "AI_AUTO")
+        self.cmb_trans_style.addItem("🌊 디졸브 MIX", "MIX")
+        self.cmb_trans_style.addItem("✨ 플래시 DIP", "DIP")
+        self.cmb_trans_style.addItem("🚪 와이프 WIPE", "WIPE")
+        self.cmb_trans_style.addItem("📐 3D 슬라이드 DVE", "DVE")
+        self.cmb_trans_style.addItem("⚡ 즉각 컷 CUT", "CUT")
+        self.cmb_trans_style.currentIndexChanged.connect(self._on_atem_transition_settings_changed)
+        btn_col.addWidget(self.cmb_trans_style)
+
+        rate_h = QHBoxLayout()
+        self.lbl_trans_rate = QLabel("속도 0.7s")
+        self.lbl_trans_rate.setFixedWidth(58)
+        self.lbl_trans_rate.setStyleSheet("color: #4ade80; font-size: 10.5px;")
+        rate_h.addWidget(self.lbl_trans_rate)
+        self.slider_trans_rate = QSlider(Qt.Horizontal)
+        self.slider_trans_rate.setRange(2, 20)
+        self.slider_trans_rate.setValue(7)
+        self.slider_trans_rate.valueChanged.connect(self._on_atem_transition_settings_changed)
+        rate_h.addWidget(self.slider_trans_rate)
+        btn_col.addLayout(rate_h)
+
+        # Hardware Keyers: PiP / DSK / FTB
         hw_row = QHBoxLayout()
         hw_row.setSpacing(4)
         self.btn_atem_pip = QPushButton("🖼️ PiP")
         self.btn_atem_pip.setCheckable(True)
-        self.btn_atem_pip.setToolTip("화면 속 작은 화면(Picture-in-Picture): 보조 카메라를 우측 하단에 동시 표시")
         self.btn_atem_pip.clicked.connect(self._on_toggle_atem_pip)
         hw_row.addWidget(self.btn_atem_pip)
 
-        self.btn_atem_ftb = QPushButton("🌑 암전(FTB)")
+        self.btn_atem_dsk = QPushButton("🏷️ DSK")
+        self.btn_atem_dsk.setCheckable(True)
+        self.btn_atem_dsk.setToolTip("Downstream Keyer 0: 방송 하단 밴드 로고/타이틀 자막 ON/OFF")
+        self.btn_atem_dsk.clicked.connect(self._on_toggle_atem_dsk)
+        hw_row.addWidget(self.btn_atem_dsk)
+
+        self.btn_atem_ftb = QPushButton("🌑 FTB")
         self.btn_atem_ftb.setCheckable(True)
-        self.btn_atem_ftb.setToolTip("Fade-to-Black: 공연 시작/종료 시 방송 화면을 부드럽게 암전시킵니다")
+        self.btn_atem_ftb.setToolTip("Fade-to-Black (단축키 F): 방송 화면 부드러운 암전")
         self.btn_atem_ftb.clicked.connect(self._on_toggle_atem_ftb)
         hw_row.addWidget(self.btn_atem_ftb)
+        btn_col.addLayout(hw_row)
 
-        self.btn_atem_afv = QPushButton("🔊 AFV")
-        self.btn_atem_afv.setCheckable(True)
-        self.btn_atem_afv.setToolTip("Audio-Follow-Video: 송출되는 카메라의 마이크 소리가 자동으로 따라가게 설정")
-        self.btn_atem_afv.clicked.connect(self._on_toggle_atem_afv)
-        hw_row.addWidget(self.btn_atem_afv)
-        center_vbox.addLayout(hw_row)
+        tbar_row.addLayout(btn_col, stretch=1)
+        cv.addLayout(tbar_row)
 
-        self.lbl_hold_friendly = QLabel("⏱️ 화면 유지 타이머 (대기 모드)")
-        self.lbl_hold_friendly.setWordWrap(True)
+        self.lbl_hold_friendly = QLabel("⏱️ 유지 타이머 (대기)")
         self.lbl_hold_friendly.setAlignment(Qt.AlignCenter)
-        self.lbl_hold_friendly.setStyleSheet("color: #93c5fd; font-size: 11px;")
-        center_vbox.addWidget(self.lbl_hold_friendly)
+        self.lbl_hold_friendly.setStyleSheet("color: #93c5fd; font-size: 10.5px;")
+        cv.addWidget(self.lbl_hold_friendly)
 
         self.bar_hold = QProgressBar()
         self.bar_hold.setRange(0, 100)
         self.bar_hold.setValue(0)
-        center_vbox.addWidget(self.bar_hold)
+        cv.addWidget(self.bar_hold)
 
-        studio_hbox.addWidget(center_frame)
+        studio_row.addWidget(center)
 
-        # Right Monitor: PROGRAM
-        pgm_box = QGroupBox("🔴 현재 방송 송출 화면 (OBS Studio 녹화·생방송 출력 / Program)")
+        # Right: PROGRAM Monitor (Red ON AIR Tally, Clean Feed Default) + Stereo Master VU Meter
+        pgm_box = QGroupBox("🔴 PROGRAM (ON AIR 방송 송출 화면 — Clean Feed 기본)")
         pgm_box.setStyleSheet("QGroupBox { border: 2px solid #e5252a; }")
-        pgm_layout = QVBoxLayout(pgm_box)
-        pgm_layout.setSpacing(6)
+        pgm_v = QVBoxLayout(pgm_box)
+        pgm_v.setContentsMargins(6, 10, 6, 6)
+        pgm_v.setSpacing(4)
+
         self.lbl_pgm_screen = QLabel()
-        self.lbl_pgm_screen.setFixedSize(455, 225)
+        self.lbl_pgm_screen.setFixedSize(PGM_W, PGM_H)
         self.lbl_pgm_screen.setAlignment(Qt.AlignCenter)
-        self.lbl_pgm_screen.setStyleSheet("background-color: #12141a; border-radius: 6px;")
-        pgm_layout.addWidget(self.lbl_pgm_screen, alignment=Qt.AlignCenter)
+        self.lbl_pgm_screen.setStyleSheet("background-color: #0e1016; border-radius: 5px;")
+        pgm_v.addWidget(self.lbl_pgm_screen, alignment=Qt.AlignCenter)
 
-        self.lbl_pgm_desc = QLabel("대기 중 — 상단의 [▶ 시스템 시작] 버튼을 누르면 방송 송출 화면이 표시됩니다.")
-        self.lbl_pgm_desc.setWordWrap(True)
-        self.lbl_pgm_desc.setAlignment(Qt.AlignCenter)
-        self.lbl_pgm_desc.setStyleSheet("color: #f87171; font-size: 12px; font-weight: bold;")
-        pgm_layout.addWidget(self.lbl_pgm_desc)
-        studio_hbox.addWidget(pgm_box, stretch=4)
+        pgm_info = QHBoxLayout()
+        self.lbl_pgm_desc = QLabel("대기 중 — ON AIR 시작 시 Clean Feed 표시")
+        self.lbl_pgm_desc.setStyleSheet("color: #f87171; font-weight: bold;")
+        pgm_info.addWidget(self.lbl_pgm_desc, stretch=1)
 
-        main_vbox.addLayout(studio_hbox)
+        self.btn_pgm_hud = QPushButton("👁️ AI HUD (H)")
+        self.btn_pgm_hud.setCheckable(True)
+        self.btn_pgm_hud.setChecked(False)
+        self.btn_pgm_hud.setFixedHeight(22)
+        self.btn_pgm_hud.setToolTip("Program 모니터에 AI 바운딩 박스 오버레이 표시 토글 (기본: Clean Feed)")
+        self.btn_pgm_hud.clicked.connect(lambda: setattr(self, "show_pgm_hud", self.btn_pgm_hud.isChecked()))
+        pgm_info.addWidget(self.btn_pgm_hud)
+        pgm_v.addLayout(pgm_info)
 
-        # =====================================================================
-        # 3. DECLUTTERED CAMERA 1~4 CARDS
-        # =====================================================================
-        cams_hbox = QHBoxLayout()
-        cams_hbox.setSpacing(10)
+        # Broadcast Stereo Master VU Meter directly under Preview Monitor so Program keeps full exact 16:9 height
+        self.vu_meter = StereoVUMeterWidget()
+        pvw_v.addWidget(self.vu_meter)
+
+        studio_row.addWidget(pgm_box, stretch=4)
+        root.addLayout(studio_row)
+
+        # ---------------------------------------------------------------------
+        # ROW 3: 4-CHANNEL vMix/ATEM MULTIVIEW GRID WITH ROLES & PIN/EXCLUDE
+        # ---------------------------------------------------------------------
+        cams_row = QHBoxLayout()
+        cams_row.setSpacing(8)
 
         self.cam_cards: Dict[int, QGroupBox] = {}
+        self.cam_role_combos: Dict[int, QComboBox] = {}
         self.cam_source_combos: Dict[int, QComboBox] = {}
-        self.cam_img_labels: Dict[int, QLabel] = {}
+        self.cam_img_labels: Dict[int, ClickableVideoLabel] = {}
         self.cam_badge_labels: Dict[int, QLabel] = {}
-
-        friendly_names = {
-            1: "1번 카메라 (전체 풀샷)",
-            2: "2번 카메라 (보컬 클로즈업)",
-            3: "3번 카메라 (악기/솔로)",
-            4: "4번 카메라 (무빙/측면)",
-        }
+        self.cam_mini_bars: Dict[int, tuple[QProgressBar, QProgressBar, QProgressBar]] = {}
+        self.cam_lock_btns: Dict[int, QPushButton] = {}
+        self.cam_mute_btns: Dict[int, QPushButton] = {}
 
         for cid in range(1, 5):
-            card = QGroupBox(f"📹 {friendly_names[cid]}")
-            cvbox = QVBoxLayout(card)
-            cvbox.setContentsMargins(10, 10, 10, 8)
-            cvbox.setSpacing(6)
+            card = QGroupBox(f"CAM {cid}")
+            cvb = QVBoxLayout(card)
+            cvb.setContentsMargins(6, 10, 6, 5)
+            cvb.setSpacing(4)
 
-            status_row = QHBoxLayout()
-            lbl_src_tag = QLabel("연결 소스:")
-            lbl_src_tag.setStyleSheet("color: #94a3b8; font-size: 11px;")
-            status_row.addWidget(lbl_src_tag)
+            # Role selector + Status badge
+            hdr = QHBoxLayout()
+            hdr.setSpacing(4)
+            cmb_role = QComboBox()
+            for r_code in CAMERA_ROLES:
+                cmb_role.addItem(CAMERA_ROLE_LABELS_KR[r_code], r_code)
+            default_role = DEFAULT_CAMERA_ROLES[cid]
+            cmb_role.setCurrentIndex(CAMERA_ROLES.index(default_role))
+            cmb_role.currentIndexChanged.connect(lambda _, c=cid: self._on_cam_role_changed(c))
+            self.cam_role_combos[cid] = cmb_role
+            hdr.addWidget(cmb_role, stretch=1)
 
-            lbl_badge = QLabel("⏸ 대기 중 (OFF)")
-            lbl_badge.setStyleSheet("color: #94a3b8; font-weight: bold; font-size: 11.5px;")
+            lbl_badge = QLabel("⏸ 대기")
+            lbl_badge.setStyleSheet("color: #94a3b8; font-weight: bold; font-size: 10.5px;")
             self.cam_badge_labels[cid] = lbl_badge
-            status_row.addWidget(lbl_badge, alignment=Qt.AlignRight)
-            cvbox.addLayout(status_row)
+            hdr.addWidget(lbl_badge)
+            cvb.addLayout(hdr)
 
-            src_row = QHBoxLayout()
-            src_row.setSpacing(6)
+            # Clickable Multiview video surface (exact 16:9)
+            img_lbl = ClickableVideoLabel(cid)
+            img_lbl.setFixedSize(CAM_UI_W, CAM_UI_H)
+            img_lbl.setAlignment(Qt.AlignCenter)
+            img_lbl.setStyleSheet("background-color: #0e1016; border-radius: 5px;")
+            img_lbl.clicked.connect(self._on_select_preview_cam)
+            img_lbl.double_clicked.connect(lambda c: self._manual_cut(c, force_style="CUT"))
+            cvb.addWidget(img_lbl, alignment=Qt.AlignCenter)
+
+            # Compact 3-Metric Mini Bar Strip (Framing / Motion / Audio)
+            bars_h = QHBoxLayout()
+            bars_h.setSpacing(4)
+            mb_list = []
+            for lbl_txt, col in (("구도", "#4ade80"), ("모션", "#38bdf8"), ("음향", "#fb923c")):
+                pb = QProgressBar()
+                pb.setRange(0, 100)
+                pb.setValue(0)
+                pb.setFixedHeight(11)
+                pb.setFormat(f"{lbl_txt} %p%")
+                pb.setStyleSheet(
+                    f"QProgressBar {{ font-size: 8.5px; height: 11px; background: #0f1218; border: 1px solid #262c3a; }}"
+                    f"QProgressBar::chunk {{ background-color: {col}; }}"
+                )
+                bars_h.addWidget(pb)
+                mb_list.append(pb)
+            self.cam_mini_bars[cid] = (mb_list[0], mb_list[1], mb_list[2])
+            cvb.addLayout(bars_h)
+
+            # Source selector + MP4 picker + Pin/Lock + Exclude/Mute
+            ctrl = QHBoxLayout()
+            ctrl.setSpacing(3)
             cmb_src = QComboBox()
             self._populate_slot_combo(cmb_src, cid)
             cmb_src.currentIndexChanged.connect(lambda _, c=cid: self._on_slot_source_combo_changed(c))
             self.cam_source_combos[cid] = cmb_src
-            src_row.addWidget(cmb_src, stretch=1)
+            ctrl.addWidget(cmb_src, stretch=1)
 
-            btn_pick_file = QPushButton("📂 파일")
-            btn_pick_file.setToolTip(f"{cid}번 카메라에 원하는 MP4 동영상 파일을 직접 배치합니다")
-            btn_pick_file.setFixedWidth(62)
-            btn_pick_file.clicked.connect(lambda _, c=cid: self._pick_custom_mp4_for_slot(c))
-            src_row.addWidget(btn_pick_file)
-            cvbox.addLayout(src_row)
+            btn_file = QPushButton("📂")
+            btn_file.setFixedWidth(28)
+            btn_file.setToolTip(f"{cid}번 카메라에 MP4 동영상 지정")
+            btn_file.clicked.connect(lambda _, c=cid: self._pick_custom_mp4_for_slot(c))
+            ctrl.addWidget(btn_file)
 
-            img_lbl = QLabel()
-            img_lbl.setFixedSize(330, 168)
-            img_lbl.setAlignment(Qt.AlignCenter)
-            img_lbl.setStyleSheet("background-color: #12141a; border-radius: 6px;")
-            cvbox.addWidget(img_lbl, alignment=Qt.AlignCenter)
+            btn_lock = QPushButton("📌")
+            btn_lock.setCheckable(True)
+            btn_lock.setFixedWidth(28)
+            btn_lock.setToolTip(f"{cid}번 카메라 고정(Pin Lock): 해제 전까지 이 화면 유지")
+            btn_lock.clicked.connect(lambda _, c=cid: self._on_toggle_cam_lock(c))
+            self.cam_lock_btns[cid] = btn_lock
+            ctrl.addWidget(btn_lock)
 
-            btn_direct = QPushButton(f"👆 {cid}번 카메라로 전환")
-            btn_direct.clicked.connect(lambda _, c=cid: self._manual_cut(c))
-            cvbox.addWidget(btn_direct)
+            btn_mute = QPushButton("🚫")
+            btn_mute.setCheckable(True)
+            btn_mute.setFixedWidth(28)
+            btn_mute.setToolTip(f"{cid}번 카메라 임시 제외(Mute): 카메라맨 이동/교체 시 AI 후보에서 제외")
+            btn_mute.clicked.connect(lambda _, c=cid: self._on_toggle_cam_exclude(c))
+            self.cam_mute_btns[cid] = btn_mute
+            ctrl.addWidget(btn_mute)
+            cvb.addLayout(ctrl)
 
             self.cam_cards[cid] = card
             self.cam_img_labels[cid] = img_lbl
-            cams_hbox.addWidget(card)
+            cams_row.addWidget(card)
 
-        main_vbox.addLayout(cams_hbox)
+        root.addLayout(cams_row)
 
-        # =====================================================================
-        # 4. CLEAN 3-SECTION BOTTOM STUDIO DOCK
-        # =====================================================================
-        docks_hbox = QHBoxLayout()
-        docks_hbox.setSpacing(12)
+        # ---------------------------------------------------------------------
+        # ROW 4: ATEM HARDWARE M/E BUS DECK (LEFT) + ZERO-SCROLL 4-TAB DOCK (RIGHT)
+        # ---------------------------------------------------------------------
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
 
-        # Section 1: 카메라 대수 & 모드 프리셋
-        dock_conn = QGroupBox("🔌 1. 카메라 대수 (2대·3대·4대) & 일괄 연결")
-        conn_vbox = QVBoxLayout(dock_conn)
-        conn_vbox.setSpacing(7)
+        # Left: ATEM Style M/E Control Deck (Program Red Bus / Preview Green Bus)
+        me_box = QGroupBox("🎛️ ATEM M/E 스위처 데크 (단축키 연동)")
+        me_box.setFixedWidth(455)
+        me_v = QVBoxLayout(me_box)
+        me_v.setContentsMargins(8, 10, 8, 6)
+        me_v.setSpacing(6)
 
-        preset_hbox = QHBoxLayout()
-        self.btn_p2 = QPushButton("📹 카메라 2대\n(1·2번 사용)")
-        self.btn_p3 = QPushButton("📹 카메라 3대\n(1·2·3번 사용)")
-        self.btn_p4 = QPushButton("📹 카메라 4대\n(1~4번 모두)")
+        self.pgm_bus_btns: Dict[int, QPushButton] = {}
+        self.pvw_bus_btns: Dict[int, QPushButton] = {}
+
+        pgm_row = QHBoxLayout()
+        pgm_row.setSpacing(5)
+        lbl_pg = QLabel("PGM\n(방송)")
+        lbl_pg.setFixedWidth(44)
+        lbl_pg.setStyleSheet("color: #f87171; font-weight: bold; font-size: 10.5px;")
+        pgm_row.addWidget(lbl_pg)
+        for cid in range(1, 5):
+            b = QPushButton(f"CAM {cid}\nCtrl+{cid}")
+            b.setCheckable(True)
+            b.setFixedHeight(42)
+            b.setStyleSheet(
+                """
+                QPushButton { background-color: #242936; border: 1px solid #3f4759; color: #cbd5e1; }
+                QPushButton:checked { background-color: #dc2626; border: 2px solid #fca5a5; color: #ffffff; }
+                """
+            )
+            b.clicked.connect(lambda _, c=cid: self._manual_cut(c, force_style="CUT"))
+            self.pgm_bus_btns[cid] = b
+            pgm_row.addWidget(b)
+        me_v.addLayout(pgm_row)
+
+        pvw_row = QHBoxLayout()
+        pvw_row.setSpacing(5)
+        lbl_pv = QLabel("PVW\n(대기)")
+        lbl_pv.setFixedWidth(44)
+        lbl_pv.setStyleSheet("color: #4ade80; font-weight: bold; font-size: 10.5px;")
+        pvw_row.addWidget(lbl_pv)
+        for cid in range(1, 5):
+            b = QPushButton(f"CAM {cid}\nKey {cid}")
+            b.setCheckable(True)
+            b.setFixedHeight(42)
+            b.setStyleSheet(
+                """
+                QPushButton { background-color: #242936; border: 1px solid #3f4759; color: #cbd5e1; }
+                QPushButton:checked { background-color: #16a34a; border: 2px solid #86efac; color: #ffffff; }
+                """
+            )
+            b.clicked.connect(lambda _, c=cid: self._on_select_preview_cam(c))
+            self.pvw_bus_btns[cid] = b
+            pvw_row.addWidget(b)
+        me_v.addLayout(pvw_row)
+
+        cam_cnt_row = QHBoxLayout()
+        cam_cnt_row.setSpacing(5)
+        cam_cnt_row.addWidget(QLabel("연결 대수:"))
+        self.btn_p2 = QPushButton("2대 (1·2)")
+        self.btn_p3 = QPushButton("3대 (1~3)")
+        self.btn_p4 = QPushButton("4대 (1~4)")
         for b in (self.btn_p2, self.btn_p3, self.btn_p4):
             b.setCheckable(True)
-            b.setMinimumHeight(40)
+            b.setFixedHeight(26)
         self.btn_p4.setChecked(True)
         self.btn_p2.clicked.connect(lambda: self._apply_cam_count_preset([1, 2], self.btn_p2))
         self.btn_p3.clicked.connect(lambda: self._apply_cam_count_preset([1, 2, 3], self.btn_p3))
         self.btn_p4.clicked.connect(lambda: self._apply_cam_count_preset([1, 2, 3, 4], self.btn_p4))
-        preset_hbox.addWidget(self.btn_p2)
-        preset_hbox.addWidget(self.btn_p3)
-        preset_hbox.addWidget(self.btn_p4)
-        conn_vbox.addLayout(preset_hbox)
+        cam_cnt_row.addWidget(self.btn_p2)
+        cam_cnt_row.addWidget(self.btn_p3)
+        cam_cnt_row.addWidget(self.btn_p4)
+        me_v.addLayout(cam_cnt_row)
 
-        batch_hbox = QHBoxLayout()
-        btn_real_mp4 = QPushButton("🎸 실제 공연 1분 영상(MP4) 4채널 배치")
-        btn_real_mp4.clicked.connect(self._load_real_concert_mp4_preset)
-        batch_hbox.addWidget(btn_real_mp4)
+        hint_lbl = QLabel("⌨️ 1~4:Preview | Ctrl+1~4:Cut | Space:CUT | Enter:AUTO | A:AI | L:Lock")
+        hint_lbl.setStyleSheet("color: #64748b; font-size: 10px;")
+        me_v.addWidget(hint_lbl)
 
-        btn_atem_mv = QPushButton("🖥️ ATEM 멀티뷰 캡처보드 크롭 모드")
-        btn_atem_mv.clicked.connect(self._load_atem_multiview_preset)
-        batch_hbox.addWidget(btn_atem_mv)
-        conn_vbox.addLayout(batch_hbox)
+        bottom_row.addWidget(me_box)
 
-        ip_hbox = QHBoxLayout()
-        ip_hbox.addWidget(QLabel("ATEM 스위처 IP:"))
-        self.txt_ip = QLineEdit("192.168.10.240")
-        ip_hbox.addWidget(self.txt_ip)
-        btn_atem_conn = QPushButton("스위처 연결")
-        btn_atem_conn.clicked.connect(self._connect_atem_switcher)
-        ip_hbox.addWidget(btn_atem_conn)
-        conn_vbox.addLayout(ip_hbox)
+        # Right: Zero-Scroll 4-Tab Studio Control Dock
+        self.tabs = QTabWidget()
+        self.tabs.setFixedHeight(178)
 
-        docks_hbox.addWidget(dock_conn, stretch=3)
+        # ---- TAB 1: 연출 / 장르 프리셋 & 템포 ----
+        tab_dir = QWidget()
+        td_v = QVBoxLayout(tab_dir)
+        td_v.setContentsMargins(10, 8, 10, 6)
+        td_v.setSpacing(6)
 
-        # Section 2: AI 화면 전환 템포 (기존 프리셋 + 초 직접 조절 슬라이더 바) & ATEM 부드러운 전환 효과
-        dock_style = QGroupBox("🎨 2. 화면전환 템포 (프리셋 + 초 직접 조절 바) & ATEM 부드러운 전환")
-        style_vbox = QVBoxLayout(dock_style)
-        style_vbox.setSpacing(6)
+        genre_row = QHBoxLayout()
+        genre_row.setSpacing(6)
+        btn_g_ballad = QPushButton("🎹 발라드/어쿠스틱 (3.8~9.5s MIX)")
+        btn_g_rock = QPushButton("🎸 록/밴드 라이브 (2.4~7.0s 정박)")
+        btn_g_fest = QPushButton("⚡ 페스티벌/EDM (1.6~4.6s CUT)")
+        btn_g_ballad.clicked.connect(lambda: self._apply_genre_preset("BALLAD"))
+        btn_g_rock.clicked.connect(lambda: self._apply_genre_preset("ROCK_BAND"))
+        btn_g_fest.clicked.connect(lambda: self._apply_genre_preset("FESTIVAL"))
+        genre_row.addWidget(btn_g_ballad)
+        genre_row.addWidget(btn_g_rock)
+        genre_row.addWidget(btn_g_fest)
+        td_v.addLayout(genre_row)
 
-        # Existing 3 Tempo Preset Buttons (Preserved!)
-        style_btns = QHBoxLayout()
-        btn_calm = QPushButton("☕ 차분하게 (3.5~9.5초)")
-        btn_std = QPushButton("🎸 표준 공연 (2.5~7.5초)")
-        btn_fast = QPushButton("⚡ 역동적 (1.8~5.5초)")
-        for b in (btn_calm, btn_std, btn_fast):
-            b.setMinimumHeight(30)
-        btn_calm.clicked.connect(lambda: self._apply_style_preset(3.5, 9.5, "차분한 전환 (3.5~9.5초 유지)"))
-        btn_std.clicked.connect(lambda: self._apply_style_preset(2.5, 7.5, "표준 공연 전환 (2.5~7.5초 유지)"))
-        btn_fast.clicked.connect(lambda: self._apply_style_preset(1.8, 5.5, "빠른 역동적 전환 (1.8~5.5초 유지)"))
-        style_btns.addWidget(btn_calm)
-        style_btns.addWidget(btn_std)
-        style_btns.addWidget(btn_fast)
-        style_vbox.addLayout(style_btns)
-
-        # Direct Second Control Slider 1: Minimum Hold Seconds (0.5s ~ 10.0s)
-        min_row = QHBoxLayout()
-        self.lbl_min_sec = QLabel("⏱️ 최소 화면 유지: 2.5초")
-        self.lbl_min_sec.setFixedWidth(145)
+        sliders_grid = QGridLayout()
+        sliders_grid.setSpacing(6)
+        self.lbl_min_sec = QLabel("⏱️ 최소 유지: 2.5초")
         self.lbl_min_sec.setStyleSheet("color: #93c5fd; font-weight: bold;")
-        min_row.addWidget(self.lbl_min_sec)
-
         self.slider_min_hold = QSlider(Qt.Horizontal)
-        self.slider_min_hold.setRange(5, 100)  # 0.5s ~ 10.0s (0.1s resolution)
+        self.slider_min_hold.setRange(5, 100)
         self.slider_min_hold.setValue(25)
         self.slider_min_hold.valueChanged.connect(self._on_hold_sliders_changed)
-        min_row.addWidget(self.slider_min_hold, stretch=1)
-        style_vbox.addLayout(min_row)
 
-        # Direct Second Control Slider 2: Maximum Rotation Seconds (2.0s ~ 20.0s)
-        max_row = QHBoxLayout()
-        self.lbl_max_sec = QLabel("🔄 최대 순환 시간: 7.5초")
-        self.lbl_max_sec.setFixedWidth(145)
+        self.lbl_max_sec = QLabel("🔄 최대 순환: 7.5초")
         self.lbl_max_sec.setStyleSheet("color: #60a5fa; font-weight: bold;")
-        max_row.addWidget(self.lbl_max_sec)
-
         self.slider_max_hold = QSlider(Qt.Horizontal)
-        self.slider_max_hold.setRange(20, 200)  # 2.0s ~ 20.0s (0.1s resolution)
+        self.slider_max_hold.setRange(20, 200)
         self.slider_max_hold.setValue(75)
         self.slider_max_hold.valueChanged.connect(self._on_hold_sliders_changed)
-        max_row.addWidget(self.slider_max_hold, stretch=1)
-        style_vbox.addLayout(max_row)
 
-        # ATEM Smooth Transition Effect Style & Duration Bar
-        trans_row = QHBoxLayout()
-        trans_row.addWidget(QLabel("🌊 ATEM 전환 효과:"))
-        self.cmb_trans_style = QComboBox()
-        self.cmb_trans_style.addItem("🤖 AI 자동 (긴급·비트=CUT / 일반=부드러운 MIX 디졸브)", "AI_AUTO")
-        self.cmb_trans_style.addItem("🌊 부드러운 디졸브 겹침 전환 (ATEM MIX)", "MIX")
-        self.cmb_trans_style.addItem("✨ 플래시 디프 전환 (ATEM DIP)", "DIP")
-        self.cmb_trans_style.addItem("🚪 화면 밀기 와이프 전환 (ATEM WIPE)", "WIPE")
-        self.cmb_trans_style.addItem("📐 3D 슬라이드 밀기 전환 (ATEM DVE)", "DVE")
-        self.cmb_trans_style.addItem("⚡ 즉각 컷 전환만 사용 (ATEM CUT)", "CUT")
-        self.cmb_trans_style.currentIndexChanged.connect(self._on_atem_transition_settings_changed)
-        trans_row.addWidget(self.cmb_trans_style, stretch=1)
-        style_vbox.addLayout(trans_row)
+        sliders_grid.addWidget(self.lbl_min_sec, 0, 0)
+        sliders_grid.addWidget(self.slider_min_hold, 0, 1)
+        sliders_grid.addWidget(self.lbl_max_sec, 0, 2)
+        sliders_grid.addWidget(self.slider_max_hold, 0, 3)
+        td_v.addLayout(sliders_grid)
 
-        rate_row = QHBoxLayout()
-        self.lbl_trans_rate = QLabel("✨ 부드러운 전환 속도: 0.7초")
-        self.lbl_trans_rate.setFixedWidth(165)
-        self.lbl_trans_rate.setStyleSheet("color: #4ade80;")
-        rate_row.addWidget(self.lbl_trans_rate)
-
-        self.slider_trans_rate = QSlider(Qt.Horizontal)
-        self.slider_trans_rate.setRange(2, 20)  # 0.2s ~ 2.0s
-        self.slider_trans_rate.setValue(7)
-        self.slider_trans_rate.valueChanged.connect(self._on_atem_transition_settings_changed)
-        rate_row.addWidget(self.slider_trans_rate, stretch=1)
-
-        self.chk_beat_sync = QCheckBox("🥁 비트 동기화")
+        opt_row = QHBoxLayout()
+        self.chk_beat_sync = QCheckBox("🥁 비트 정박·선행 예측 동기화")
         self.chk_beat_sync.setChecked(True)
-        self.chk_beat_sync.stateChanged.connect(
-            lambda: setattr(self.state_machine.config, "beat_sync_enabled", self.chk_beat_sync.isChecked())
-        )
-        rate_row.addWidget(self.chk_beat_sync)
-        style_vbox.addLayout(rate_row)
+        self.chk_beat_sync.stateChanged.connect(self._on_director_flags_changed)
+        opt_row.addWidget(self.chk_beat_sync)
 
-        docks_hbox.addWidget(dock_style, stretch=4)
+        self.chk_energy_tempo = QCheckBox("🔥 곡 에너지 연동 템포 (발라드 느리게 / 코러스 빠르게)")
+        self.chk_energy_tempo.setChecked(True)
+        self.chk_energy_tempo.stateChanged.connect(self._on_director_flags_changed)
+        opt_row.addWidget(self.chk_energy_tempo)
 
-        # Section 3: 과업 채점 & 스크롤 위치 완벽 고정 알림창
-        dock_eval = QGroupBox("📊 3. AI 카메라 선택 채점 테스트 & 상태 알림창")
-        eval_vbox = QVBoxLayout(dock_eval)
-        eval_vbox.setSpacing(6)
+        opt_row.addStretch()
+        btn_real_mp4 = QPushButton("🎸 실제 공연 1분 MP4 일괄 배치")
+        btn_real_mp4.clicked.connect(self._load_real_concert_mp4_preset)
+        opt_row.addWidget(btn_real_mp4)
 
-        btn_test = QPushButton("🎯 동일 공연 장면(2대·3대·4대) AI 카메라 선택 정확도 채점하기")
-        btn_test.setStyleSheet("background-color: #e5252a; color: white; padding: 7px; font-size: 12px;")
-        btn_test.clicked.connect(self._run_friendly_benchmark)
-        eval_vbox.addWidget(btn_test)
+        btn_atem_mv = QPushButton("🖥️ ATEM 멀티뷰 크롭 모드")
+        btn_atem_mv.clicked.connect(self._load_atem_multiview_preset)
+        opt_row.addWidget(btn_atem_mv)
+        td_v.addLayout(opt_row)
+        self.tabs.addTab(tab_dir, "🎛️ 연출 · 장르 템포")
+
+        # ---- TAB 2: 오디오 / FOH 멀티채널 매핑 ----
+        tab_aud = QWidget()
+        ta_v = QVBoxLayout(tab_aud)
+        ta_v.setContentsMargins(10, 8, 10, 6)
+        ta_v.setSpacing(6)
+
+        aud_src_row = QHBoxLayout()
+        aud_src_row.addWidget(QLabel("오디오 분석 소스:"))
+        self.cmb_audio_src = QComboBox()
+        self._populate_audio_source_combo()
+        self.cmb_audio_src.currentIndexChanged.connect(self._on_audio_source_changed)
+        aud_src_row.addWidget(self.cmb_audio_src, stretch=1)
+
+        self.lbl_audio_offset = QLabel("싱크 보정: 0ms")
+        self.lbl_audio_offset.setFixedWidth(98)
+        self.lbl_audio_offset.setStyleSheet("color: #38bdf8;")
+        aud_src_row.addWidget(self.lbl_audio_offset)
+
+        self.slider_audio_offset = QSlider(Qt.Horizontal)
+        self.slider_audio_offset.setRange(-200, 200)
+        self.slider_audio_offset.setValue(0)
+        self.slider_audio_offset.setFixedWidth(150)
+        self.slider_audio_offset.valueChanged.connect(self._on_audio_offset_changed)
+        aud_src_row.addWidget(self.slider_audio_offset)
+        ta_v.addLayout(aud_src_row)
+
+        asio_row = QHBoxLayout()
+        asio_row.addWidget(QLabel("🎚️ 프로 ASIO/FOH 멀티채널 매핑 (4ch+ 장치용):"))
+        self.spn_ch_drum = QSpinBox()
+        self.spn_ch_drum.setRange(0, 16)
+        self.spn_ch_drum.setValue(1)
+        self.spn_ch_vocal = QSpinBox()
+        self.spn_ch_vocal.setRange(0, 16)
+        self.spn_ch_vocal.setValue(3)
+        self.spn_ch_guitar = QSpinBox()
+        self.spn_ch_guitar.setRange(0, 16)
+        self.spn_ch_guitar.setValue(4)
+        for txt, spn in (("드럼 Ch:", self.spn_ch_drum), ("보컬 Ch:", self.spn_ch_vocal), ("기타 Ch:", self.spn_ch_guitar)):
+            asio_row.addWidget(QLabel(txt))
+            spn.setFixedWidth(48)
+            asio_row.addWidget(spn)
+        btn_apply_asio = QPushButton("채널 매핑 적용")
+        btn_apply_asio.clicked.connect(self._on_apply_asio_channel_map)
+        asio_row.addWidget(btn_apply_asio)
+        asio_row.addStretch()
+        ta_v.addLayout(asio_row)
+
+        afv_row = QHBoxLayout()
+        afv_row.addWidget(QLabel("🔊 모니터/vMix 가상오디오 출력:"))
+        self.cmb_audio_out = QComboBox()
+        self._populate_audio_output_combo()
+        self.cmb_audio_out.currentIndexChanged.connect(self._on_audio_output_changed)
+        afv_row.addWidget(self.cmb_audio_out, stretch=1)
+
+        self.btn_atem_afv = QPushButton("ATEM AFV [OFF]")
+        self.btn_atem_afv.setCheckable(True)
+        self.btn_atem_afv.setToolTip("밴드 공연에서는 카메라 전환 시 음색이 튀지 않도록 AFV OFF(마스터 FOH 오디오 고정)를 권장합니다")
+        self.btn_atem_afv.clicked.connect(self._on_toggle_atem_afv)
+        afv_row.addWidget(self.btn_atem_afv)
+        ta_v.addLayout(afv_row)
+
+        self.lbl_audio_status = QLabel("ℹ️ MP4 실음원 또는 HDMI 캡처보드/FOH 오디오를 실시간 FFT 분석합니다.")
+        self.lbl_audio_status.setStyleSheet("color: #94a3b8; font-size: 10.5px;")
+        ta_v.addWidget(self.lbl_audio_status)
+        self.tabs.addTab(tab_aud, "🎙️ 오디오 · FOH 채널 매핑")
+
+        # ---- TAB 3: 스위처 플랫폼 (ATEM / vMix / OBS) ----
+        tab_sw = QWidget()
+        ts_g = QGridLayout(tab_sw)
+        ts_g.setContentsMargins(10, 8, 10, 6)
+        ts_g.setSpacing(6)
+
+        ts_g.addWidget(QLabel("활성 스위처 플랫폼:"), 0, 0)
+        self.cmb_platform = QComboBox()
+        self.cmb_platform.addItem("🎛️ ATEM Mini Pro (PyATEMMax UDP — 권장)", "ATEM")
+        self.cmb_platform.addItem("📺 vMix 직접 스위칭 (HTTP/XML API)", "VMIX")
+        self.cmb_platform.addItem("🎥 OBS Studio 직접 스위칭 (WebSocket v5)", "OBS")
+        self.cmb_platform.addItem("🔗 ATEM + OBS 동시 미러링", "ATEM_OBS")
+        self.cmb_platform.currentIndexChanged.connect(self._on_platform_changed)
+        ts_g.addWidget(self.cmb_platform, 0, 1, 1, 3)
+
+        ts_g.addWidget(QLabel("ATEM IP:"), 1, 0)
+        self.txt_ip = QLineEdit("192.168.10.240")
+        ts_g.addWidget(self.txt_ip, 1, 1)
+        btn_atem_conn = QPushButton("ATEM 연결")
+        btn_atem_conn.clicked.connect(self._connect_atem_switcher)
+        ts_g.addWidget(btn_atem_conn, 1, 2)
+
+        ts_g.addWidget(QLabel("vMix Host:Port:"), 1, 3)
+        self.txt_vmix = QLineEdit("127.0.0.1:8088")
+        ts_g.addWidget(self.txt_vmix, 1, 4)
+        btn_vmix_conn = QPushButton("vMix 연결")
+        btn_vmix_conn.clicked.connect(self._connect_vmix)
+        ts_g.addWidget(btn_vmix_conn, 1, 5)
+
+        ts_g.addWidget(QLabel("OBS Host:Port:"), 2, 0)
+        self.txt_obs = QLineEdit("127.0.0.1:4455")
+        ts_g.addWidget(self.txt_obs, 2, 1)
+        ts_g.addWidget(QLabel("OBS 암호:"), 2, 2)
+        self.txt_obs_pw = QLineEdit("")
+        self.txt_obs_pw.setEchoMode(QLineEdit.Password)
+        ts_g.addWidget(self.txt_obs_pw, 2, 3, 1, 2)
+        btn_obs_conn = QPushButton("OBS 연결")
+        btn_obs_conn.clicked.connect(self._connect_obs)
+        ts_g.addWidget(btn_obs_conn, 2, 5)
+
+        self.tabs.addTab(tab_sw, "🔌 스위처 (ATEM · vMix · OBS)")
+
+        # ---- TAB 4: 방송 이벤트 로그 & 벤치마크 채점 ----
+        tab_log = QWidget()
+        tl_v = QVBoxLayout(tab_log)
+        tl_v.setContentsMargins(8, 6, 8, 6)
+        tl_v.setSpacing(4)
+
+        log_hdr = QHBoxLayout()
+        btn_bench = QPushButton("🎯 동일 공연(2·3·4대) AI 선택 정확도 벤치마크 실행")
+        btn_bench.setStyleSheet("background-color: #b91c1c; border-color: #f87171; color: white;")
+        btn_bench.clicked.connect(self._run_friendly_benchmark)
+        log_hdr.addWidget(btn_bench)
+        log_hdr.addStretch()
+        btn_clear_log = QPushButton("로그 비우기")
+        btn_clear_log.clicked.connect(lambda: set_text_at_top(self.txt_friendly_log, ""))
+        log_hdr.addWidget(btn_clear_log)
+        tl_v.addLayout(log_hdr)
 
         self.txt_friendly_log = QTextEdit()
         self.txt_friendly_log.setReadOnly(True)
-        self.txt_friendly_log.setLineWrapMode(QTextEdit.WidgetWidth)
         set_text_at_top(
             self.txt_friendly_log,
-            "⏸ [대기 모드 (OFF)] 현재 모든 영상 재생이 멈춰 있는 깔끔한 대기 상태입니다.\n"
-            "• 상단의 초록색 [▶ 시스템 시작 (영상 수신 & AI 켜기)] 버튼을 누르시면 실제 공연 1분 멀티캠 영상(또는 연결된 장비) 분석이 시작됩니다.\n"
-            "• 좌측 패널의 [최소 화면 유지 / 최대 순환 시간] 슬라이더 바를 움직여 원하는 초(0.1초 단위)로 템포를 자유롭게 조절해 보세요.\n"
-            "• ATEM 전환 효과를 [부드러운 디졸브(MIX)], [화면 밀기(WIPE)], [3D 슬라이드(DVE)] 또는 [PiP]로 설정하면 ATEM 본체 명령과 함께 방송 화면에도 부드러운 전환 효과가 실시간 적용됩니다.",
+            "⏸ [대기 모드] ATEM · OBS · vMix 프로 밴드공연 AI 방송 디렉터가 준비되었습니다.\n"
+            "• 상단의 [▶ ON AIR 시작]을 누르면 별도 워커 스레드에서 영상·실시간 오디오 DSP 분석이 시작됩니다.\n"
+            "• 각 카메라의 역할(WIDE / VOCAL / INSTRUMENT / DRUM / ROAMING)을 지정하고 단축키(1~4, Space, Enter)로 즉시 개입할 수 있습니다.",
         )
-        eval_vbox.addWidget(self.txt_friendly_log)
+        tl_v.addWidget(self.txt_friendly_log)
+        self.tabs.addTab(tab_log, "📊 방송 로그 · 벤치마크")
 
-        docks_hbox.addWidget(dock_eval, stretch=4)
-        main_vbox.addLayout(docks_hbox)
+        bottom_row.addWidget(self.tabs, stretch=1)
+        root.addLayout(bottom_row)
+
+    def _setup_shortcuts(self) -> None:
+        for cid in range(1, 5):
+            QShortcut(QKeySequence(str(cid)), self, activated=lambda c=cid: self._on_select_preview_cam(c))
+            QShortcut(QKeySequence(f"Ctrl+{cid}"), self, activated=lambda c=cid: self._manual_cut(c, force_style="CUT"))
+        QShortcut(QKeySequence(Qt.Key_Space), self, activated=lambda: self._manual_cut(self.state_machine.preview_cam, force_style="CUT"))
+        QShortcut(QKeySequence(Qt.Key_Return), self, activated=lambda: self._manual_cut(self.state_machine.preview_cam, force_style="AUTO"))
+        QShortcut(QKeySequence(Qt.Key_Enter), self, activated=lambda: self._manual_cut(self.state_machine.preview_cam, force_style="AUTO"))
+        QShortcut(QKeySequence("A"), self, activated=lambda: self.btn_ai_toggle.click())
+        QShortcut(QKeySequence("H"), self, activated=lambda: self.btn_pgm_hud.click())
+        QShortcut(QKeySequence("F"), self, activated=lambda: self.btn_atem_ftb.click())
+        QShortcut(QKeySequence("P"), self, activated=lambda: self.btn_popout.click())
+        QShortcut(QKeySequence("L"), self, activated=self._toggle_lock_current_program)
+
+    def _append_log(self, msg: str) -> None:
+        append_log_preserving_scroll(self.txt_friendly_log, msg)
 
     # =========================================================================
-    # Standby Screen & Master Power Control
+    # Standby Screens & Master Power Control
     # =========================================================================
 
     def _render_standby_screens(self) -> None:
-        """Draws calm dark Standby screens on all monitors when system_running is False."""
-        self.lbl_pvw_screen.setPixmap(
-            make_standby_pixmap(455, 225, "PREVIEW - STANDBY (OFF)", "Click [START SYSTEM] on top left to begin")
-        )
-        self.lbl_pgm_screen.setPixmap(
-            make_standby_pixmap(455, 225, "PROGRAM - STANDBY (OFF)", "No video is playing in Standby Mode")
-        )
-        self.lbl_pvw_desc.setText("대기 모드 — [▶ 시스템 시작]을 누르면 다음 추천 카메라가 표시됩니다.")
-        self.lbl_pgm_desc.setText("대기 모드 — [▶ 시스템 시작]을 누르면 방송 송출 화면이 표시됩니다.")
-        self.lbl_hold_friendly.setText("⏱️ 화면 유지 타이머 (현재 대기 중)")
-        self.bar_hold.setValue(0)
+        if self.is_frozen or not self.has_bundled_real_mp4s:
+            # Clean pure broadcast black screen when no mock videos are bundled
+            black_pvw = np.zeros((PVW_H, PVW_W, 3), dtype=np.uint8)
+            black_pgm = np.zeros((PGM_H, PGM_W, 3), dtype=np.uint8)
+            black_cam = np.zeros((CAM_UI_H, CAM_UI_W, 3), dtype=np.uint8)
+            self.lbl_pvw_screen.setPixmap(bgr_to_qpixmap(black_pvw, PVW_W, PVW_H))
+            self.lbl_pgm_screen.setPixmap(bgr_to_qpixmap(black_pgm, PGM_W, PGM_H))
+            for cid in range(1, 5):
+                enabled = cid in self.active_channels
+                self.cam_img_labels[cid].setPixmap(bgr_to_qpixmap(black_cam, CAM_UI_W, CAM_UI_H))
+                self.cam_badge_labels[cid].setText("⬛ 신호 대기" if enabled else "🔌 꺼짐")
+                self.cam_badge_labels[cid].setStyleSheet("color: #94a3b8; font-weight: bold;")
+                self.cam_cards[cid].setStyleSheet("QGroupBox { border: 1px solid #2d3344; }")
+                for pb in self.cam_mini_bars[cid]:
+                    pb.setValue(0)
+        else:
+            self.lbl_pvw_screen.setPixmap(make_standby_pixmap(PVW_W, PVW_H, "PREVIEW - STANDBY", "Press [ON AIR] or Space/Enter"))
+            self.lbl_pgm_screen.setPixmap(make_standby_pixmap(PGM_W, PGM_H, "PROGRAM - STANDBY (OFF)", "Clean Feed 16:9 Output"))
+            for cid in range(1, 5):
+                enabled = cid in self.active_channels
+                role_txt = self.scorer.camera_roles.get(cid, "WIDE")
+                self.cam_img_labels[cid].setPixmap(
+                    make_standby_pixmap(CAM_UI_W, CAM_UI_H, f"CAM {cid} [{role_txt}]", "Ready" if enabled else "Disabled")
+                )
+                self.cam_badge_labels[cid].setText("⏸ 대기" if enabled else "🔌 꺼짐")
+                self.cam_badge_labels[cid].setStyleSheet("color: #94a3b8; font-weight: bold;")
+                self.cam_cards[cid].setStyleSheet("QGroupBox { border: 1px solid #2d3344; }")
+                for pb in self.cam_mini_bars[cid]:
+                    pb.setValue(0)
 
+        self.popout_win.set_black_frame()
+        self.vu_meter.set_standby()
+        self.tbar.set_visual_position(0.0)
+        self.lbl_bpm_pill.setText("🥁 -- BPM")
+        self.lbl_section_pill.setText("SECTION: STANDBY")
+        self.bar_hold.setValue(0)
+        self.lbl_hold_friendly.setText("⏱️ 유지 타이머 (대기)")
+        self._update_me_bus_buttons(self.state_machine.program_cam, self.state_machine.preview_cam)
+
+    def _update_me_bus_buttons(self, pgm: int, pvw: int) -> None:
         for cid in range(1, 5):
-            enabled = cid in self.active_channels
-            sub = "Ready (Click Start to Play)" if enabled else "Disabled Port (OFF)"
-            self.cam_img_labels[cid].setPixmap(
-                make_standby_pixmap(330, 168, f"CAM {cid} - STANDBY", sub)
-            )
-            self.cam_badge_labels[cid].setText("⏸ 대기 중" if enabled else "🔌 꺼짐")
-            self.cam_badge_labels[cid].setStyleSheet("color: #94a3b8; font-weight: bold;")
-            self.cam_cards[cid].setStyleSheet("QGroupBox { border: 1px solid #323746; }")
+            self.pgm_bus_btns[cid].blockSignals(True)
+            self.pvw_bus_btns[cid].blockSignals(True)
+            self.pgm_bus_btns[cid].setChecked(cid == pgm)
+            self.pvw_bus_btns[cid].setChecked(cid == pvw)
+            self.pgm_bus_btns[cid].blockSignals(False)
+            self.pvw_bus_btns[cid].blockSignals(False)
 
     def _on_toggle_master_power(self) -> None:
         self.system_running = self.btn_power.isChecked()
         if self.system_running:
-            self.btn_power.setText("⏹ 시스템 정지 (모든 영상 끄기 / 대기 모드)")
-            self.lbl_master_status.setText(
-                "🟢 [실시간 가동 중 (ON)] 카메라 영상을 실시간 분석하여 가장 좋은 화면으로 자동 전환하고 있습니다."
-            )
-            self.lbl_master_status.setStyleSheet("color: #4ade80; font-weight: bold; font-size: 12.5px;")
-            self.timer.start(33)
-            append_log_preserving_scroll(
-                self.txt_friendly_log, "▶ 시스템을 시작했습니다! 카메라 영상 수신 및 AI 자동 스위칭이 작동합니다."
-            )
+            self.btn_power.setText("⏹ ON AIR 정지")
+            self.lbl_master_status.setText("🟢 [멀티스레드 가동 중] 영상·오디오 실시간 분석 및 자동 연출 작동")
+            self.lbl_master_status.setStyleSheet("color: #4ade80; font-weight: bold;")
+            self.worker.active_channels = list(self.active_channels)
+            if not self.worker.isRunning():
+                self.worker.start()
+            self._append_log("▶ [ON AIR] 멀티스레드 방송 엔진 가동 — 영상 & 실시간 오디오 DSP를 시작했습니다.")
         else:
-            self.timer.stop()
-            self.btn_power.setText("▶ 시스템 시작 (영상 수신 & AI 켜기)")
-            self.lbl_master_status.setText(
-                "⏸ 현재 [대기 모드(OFF)]입니다. 모든 영상 재생이 정지되었으며 [▶ 시스템 시작]을 누르면 다시 작동합니다."
-            )
-            self.lbl_master_status.setStyleSheet("color: #cbd5e1; font-size: 12.5px;")
+            self.worker.stop_worker()
+            self.btn_power.setText("▶ ON AIR 시작")
+            self.lbl_master_status.setText("⏸ 대기 모드(OFF) — 모든 영상/오디오 분석이 안전하게 정지되었습니다.")
+            self.lbl_master_status.setStyleSheet("color: #cbd5e1;")
             self._render_standby_screens()
-            append_log_preserving_scroll(
-                self.txt_friendly_log, "⏹ 시스템을 정지하여 깔끔한 대기 모드(OFF)로 전환했습니다."
-            )
+            self._append_log("⏹ [STANDBY] 시스템을 대기 모드로 전환했습니다.")
+
+    def _on_toggle_dry_run(self) -> None:
+        en = self.btn_dry_run.isChecked()
+        self.worker.post_command(lambda: self.switcher_hub.set_dry_run(en))
+        if en:
+            self.btn_dry_run.setStyleSheet("background-color: #d97706; border: 1px solid #fbbf24; color: white;")
+            self._append_log("🛡️ [리허설 Dry-Run 켜짐] 실제 스위처에 전환 명령을 보내지 않고 AI 판단만 시뮬레이션합니다.")
+        else:
+            self.btn_dry_run.setStyleSheet("")
+            self._append_log("🔴 [리허설 Dry-Run 꺼짐] 실전 라이브 스위처 제어 모드로 복귀했습니다.")
 
     def _refresh_pip_button_badge(self) -> None:
         missing = DependencyManager.get_missing_packages()
         if not missing:
-            self.btn_pip.setText("✅ 필수 모듈(PyATEMMax) 준비 완료")
-            self.btn_pip.setStyleSheet("background-color: #1e3a8a; border: 1px solid #3b82f6; color: #93c5fd;")
+            self.btn_pip.setText("✅ 모듈")
+            self.btn_pip.setStyleSheet("background-color: #1e3a8a; border-color: #3b82f6; color: #93c5fd;")
         else:
-            names = ", ".join(m.pip_name for m in missing)
-            self.btn_pip.setText(f"📦 필수 모듈({names}) 원클릭 설치하기")
-            self.btn_pip.setStyleSheet("background-color: #d97706; border: 1px solid #fbbf24; color: white;")
+            self.btn_pip.setText(f"📦 모듈({len(missing)})")
+            self.btn_pip.setStyleSheet("background-color: #b45309; border-color: #fbbf24; color: white;")
 
     def _open_pip_installer(self) -> None:
-        dlg = DependencyInstallDialog(self)
-        dlg.exec_()
+        DependencyInstallDialog(self).exec_()
         self._refresh_pip_button_badge()
 
     def _open_verification_wizard(self) -> None:
-        dlg = ATEMVerificationDialog(self.ingestor, self.active_channels, self)
-        dlg.exec_()
+        ATEMVerificationDialog(self.ingestor, self.active_channels, self).exec_()
 
     # =========================================================================
-    # Direct Second Sliders & ATEM Smooth Transition / Hardware Controls
+    # Audio Source & Channel Mapping Controls
     # =========================================================================
+
+    def _on_toggle_clean_popout(self) -> None:
+        if self.btn_popout.isChecked():
+            self.popout_win.show()
+            self.popout_win.raise_()
+            self._append_log("📺 [16:9 Clean Program 팝아웃 창]을 열었습니다. vMix/OBS에서 Window Capture로 선택하세요 (우클릭: 1080p/테두리 없음).")
+        else:
+            self.popout_win.hide()
+
+    def _populate_audio_output_combo(self) -> None:
+        self.cmb_audio_out.blockSignals(True)
+        self.cmb_audio_out.clear()
+        self.cmb_audio_out.addItem("🔇 모니터 출력 끔 (vMix는 ATEM/FOH 오디오 직접 수신 권장)", None)
+        for od in self.discovered_audio_outputs:
+            tag = "🔄 [가상케이블·vMix추천]" if od.is_virtual_cable else "🔊"
+            self.cmb_audio_out.addItem(f"{tag} [{od.hostapi}] {od.name}", (od.index, od.name))
+        self.cmb_audio_out.blockSignals(False)
+
+    def _on_audio_output_changed(self) -> None:
+        data = self.cmb_audio_out.currentData()
+
+        def _apply() -> None:
+            if data is None:
+                self.audio_ingestor.stop_monitor_output()
+            else:
+                ok = self.audio_ingestor.start_monitor_output(int(data[0]), str(data[1]))
+                if not ok:
+                    self.worker.log_event.emit(f"⚠️ {self.audio_ingestor.last_error}")
+
+        self.worker.post_command(_apply)
+        self._append_log(f"🔊 오디오 모니터 출력 변경: {self.cmb_audio_out.currentText()}")
+
+    def _populate_audio_source_combo(self) -> None:
+        self.cmb_audio_src.blockSignals(True)
+        self.cmb_audio_src.clear()
+        if self.has_bundled_real_mp4s:
+            self.cmb_audio_src.addItem("🎵 MP4 실음원 자동 동기화 (무음 MP4 시 내장 밴드 트랙)", ("mp4_auto", None))
+        else:
+            self.cmb_audio_src.addItem("🔇 오디오 입력 대기 (아래에서 HDMI/ASIO 장치 선택)", ("off", None))
+        for ad in self.discovered_audio_devices:
+            self.cmb_audio_src.addItem(
+                f"🎙️ [{ad.hostapi}] {ad.name} ({ad.max_input_channels}ch) — {ad.role_hint_kr[:24]}",
+                ("live_device", ad.index, ad.max_input_channels, ad.name),
+            )
+        self.cmb_audio_src.addItem("🎸 내장 밴드 리허설 트랙 (124 BPM · 발라드/코러스/솔로)", ("demo_band", None))
+        if self.has_bundled_real_mp4s:
+            self.cmb_audio_src.addItem("🔇 오디오 분석 끔 (메타데이터 전용)", ("off", None))
+        self.cmb_audio_src.blockSignals(False)
+
+    def _auto_load_mp4_audio_for_current_mode(self) -> None:
+        candidates = [
+            Path("data/real_concert/source_live_concert_60s.mp4"),
+            Path(REAL_CONCERT_DEFAULT_FILES[1]),
+        ]
+        for p in candidates:
+            if p.exists():
+                ok = self.audio_ingestor.load_mp4_audio(p)
+                if ok:
+                    self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}")
+                    return
+        # Built-in sample MP4s are video-only: load synchronized 124 BPM band rehearsal track so DSP/VU work immediately
+        self.audio_ingestor.load_demo_band_track(bpm=124.0, duration_sec=60.0)
+        self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label} (MP4 무음 자동 대체)")
+
+    def _on_audio_source_changed(self) -> None:
+        data = self.cmb_audio_src.currentData()
+        if not data:
+            return
+        kind = data[0]
+
+        def _apply() -> None:
+            if kind == "mp4_auto":
+                self._auto_load_mp4_audio_for_current_mode()
+            elif kind == "demo_band":
+                self.audio_ingestor.load_demo_band_track(bpm=124.0, duration_sec=60.0)
+                QTimer.singleShot(0, lambda: self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}"))
+            elif kind == "live_device":
+                ok = self.audio_ingestor.start_live_device(
+                    device_index=int(data[1]),
+                    channels=int(data[2]),
+                    device_name=str(data[3]),
+                )
+                msg = f"✅ {self.audio_ingestor.source_label}" if ok else f"⚠️ {self.audio_ingestor.last_error}"
+                QTimer.singleShot(0, lambda m=msg: self.lbl_audio_status.setText(m))
+            else:
+                self.audio_ingestor.set_off()
+                QTimer.singleShot(0, lambda: self.lbl_audio_status.setText("🔇 오디오 분석 꺼짐 (메타데이터 모드)"))
+            self.audio.reset()
+
+        self.worker.post_command(_apply)
+        self._append_log(f"🎙️ 오디오 소스 변경: {self.cmb_audio_src.currentText()}")
+
+    def _on_audio_offset_changed(self) -> None:
+        ms = int(self.slider_audio_offset.value())
+        self.lbl_audio_offset.setText(f"싱크 보정: {ms:+d}ms")
+        self.worker.post_command(lambda: self.audio_ingestor.set_sync_offset_ms(float(ms)))
+
+    def _on_apply_asio_channel_map(self) -> None:
+        mapping: Dict[int, int] = {}
+        # Map 1-based user channels to 0-based indices for corresponding role cameras
+        drum_cam = next((c for c, r in self.scorer.camera_roles.items() if r == "DRUM"), 4)
+        vocal_cam = next((c for c, r in self.scorer.camera_roles.items() if r == "VOCAL"), 2)
+        guitar_cam = next((c for c, r in self.scorer.camera_roles.items() if r == "INSTRUMENT"), 3)
+        if self.spn_ch_drum.value() > 0:
+            mapping[self.spn_ch_drum.value() - 1] = drum_cam
+        if self.spn_ch_vocal.value() > 0:
+            mapping[self.spn_ch_vocal.value() - 1] = vocal_cam
+        if self.spn_ch_guitar.value() > 0:
+            mapping[self.spn_ch_guitar.value() - 1] = guitar_cam
+        self.worker.post_command(lambda: self.audio.set_channel_cam_map(mapping))
+        self._append_log(f"🎚️ ASIO 멀티채널 매핑 적용: {mapping}")
+
+    # =========================================================================
+    # Director Grammar, Roles, Lock/Exclude, T-Bar & Switcher Controls
+    # =========================================================================
+
+    def _apply_genre_preset(self, key: str) -> None:
+        preset = self.state_machine.apply_genre_preset(key)
+        self.slider_min_hold.blockSignals(True)
+        self.slider_max_hold.blockSignals(True)
+        self.slider_trans_rate.blockSignals(True)
+        self.slider_min_hold.setValue(int(round(preset["min_hold_sec"] * 10)))
+        self.slider_max_hold.setValue(int(round(preset["max_hold_sec"] * 10)))
+        self.slider_trans_rate.setValue(int(round(preset["transition_duration_sec"] * 10)))
+        self.slider_min_hold.blockSignals(False)
+        self.slider_max_hold.blockSignals(False)
+        self.slider_trans_rate.blockSignals(False)
+        self.chk_beat_sync.setChecked(bool(preset["beat_sync_enabled"]))
+
+        idx = self.cmb_trans_style.findData(preset["transition_mode"])
+        if idx >= 0:
+            self.cmb_trans_style.setCurrentIndex(idx)
+        self._on_hold_sliders_changed()
+        self._on_atem_transition_settings_changed()
+        self._append_log(f"🎸 장르 연출 프리셋 적용: {preset['label_kr']}")
 
     def _on_hold_sliders_changed(self) -> None:
         min_sec = round(self.slider_min_hold.value() / 10.0, 1)
         max_sec = round(self.slider_max_hold.value() / 10.0, 1)
-        # Ensure max_hold_sec is always at least min_hold_sec + 0.5s
         if max_sec < min_sec + 0.5:
             max_sec = round(min_sec + 0.5, 1)
             self.slider_max_hold.blockSignals(True)
             self.slider_max_hold.setValue(int(round(max_sec * 10)))
             self.slider_max_hold.blockSignals(False)
+        self.lbl_min_sec.setText(f"⏱️ 최소 유지: {min_sec:.1f}초")
+        self.lbl_max_sec.setText(f"🔄 최대 순환: {max_sec:.1f}초")
 
-        self.state_machine.config.min_hold_sec = min_sec
-        self.state_machine.config.max_hold_sec = max_sec
-        self.lbl_min_sec.setText(f"⏱️ 최소 화면 유지: {min_sec:.1f}초")
-        self.lbl_max_sec.setText(f"🔄 최대 순환 시간: {max_sec:.1f}초")
+        def _upd() -> None:
+            self.state_machine.config.min_hold_sec = min_sec
+            self.state_machine.config.max_hold_sec = max_sec
 
-    def _apply_style_preset(self, min_h: float, max_h: float, desc: str) -> None:
-        self.slider_min_hold.blockSignals(True)
-        self.slider_max_hold.blockSignals(True)
-        self.slider_min_hold.setValue(int(round(min_h * 10)))
-        self.slider_max_hold.setValue(int(round(max_h * 10)))
-        self.slider_min_hold.blockSignals(False)
-        self.slider_max_hold.blockSignals(False)
-        self._on_hold_sliders_changed()
-        append_log_preserving_scroll(self.txt_friendly_log, f"🎨 AI 전환 템포 프리셋 적용: {desc}")
+        self.worker.post_command(_upd)
+
+    def _on_director_flags_changed(self) -> None:
+        bs = self.chk_beat_sync.isChecked()
+        en = self.chk_energy_tempo.isChecked()
+
+        def _upd() -> None:
+            self.state_machine.config.beat_sync_enabled = bs
+            self.state_machine.config.energy_adaptive_tempo = en
+
+        self.worker.post_command(_upd)
 
     def _on_atem_transition_settings_changed(self) -> None:
         style_code = str(self.cmb_trans_style.currentData() or "AI_AUTO")
         dur_sec = round(self.slider_trans_rate.value() / 10.0, 1)
-        self.lbl_trans_rate.setText(f"✨ 부드러운 전환 속도: {dur_sec:.1f}초")
-        self.state_machine.config.transition_mode = style_code
-        self.state_machine.config.transition_duration_sec = dur_sec
-        self.atem.set_transition_style_and_rate(style_code, dur_sec)
-        append_log_preserving_scroll(
-            self.txt_friendly_log,
-            f"🌊 ATEM 전환 효과 설정: [{style_code}] (속도 {dur_sec:.1f}초 / {int(dur_sec * 30)}프레임)",
-        )
+        self.lbl_trans_rate.setText(f"속도 {dur_sec:.1f}s")
+
+        def _upd() -> None:
+            self.state_machine.config.transition_mode = style_code
+            self.state_machine.config.transition_duration_sec = dur_sec
+            self.atem.set_transition_style_and_rate(style_code, dur_sec)
+
+        self.worker.post_command(_upd)
+
+    def _on_tbar_dragged(self, pos: float) -> None:
+        self.manual_tbar_alpha = pos
+        self.worker.post_command(lambda: self.atem.set_tbar_position(pos))
+
+    def _on_toggle_ai_director(self) -> None:
+        enabled = self.btn_ai_toggle.isChecked()
+        self.btn_ai_toggle.setText("🤖 AI 자동 [ON]" if enabled else "✋ 수동 모드 [OFF]")
+        self.worker.post_command(lambda: setattr(self.state_machine, "auto_director_enabled", enabled))
+
+    def _on_toggle_pd_priority(self) -> None:
+        enabled = self.btn_pd_prio.isChecked()
+        self.worker.post_command(lambda: setattr(self.state_machine, "pd_priority_enabled", enabled))
 
     def _on_toggle_atem_pip(self) -> None:
         enabled = self.btn_atem_pip.isChecked()
-        self.atem.set_pip_enabled(enabled, fill_cam=self.state_machine.preview_cam)
-        append_log_preserving_scroll(
-            self.txt_friendly_log,
-            f"🖼️ ATEM 화면 속 작은 화면(PiP): {'켜짐(ON) — 우측 하단에 대기 카메라 동시 표시' if enabled else '꺼짐(OFF)'}",
-        )
+        self.worker.post_command(lambda: self.atem.set_pip_enabled(enabled, fill_cam=self.state_machine.preview_cam))
+        self._append_log(f"🖼️ ATEM PiP: {'ON' if enabled else 'OFF'}")
+
+    def _on_toggle_atem_dsk(self) -> None:
+        enabled = self.btn_atem_dsk.isChecked()
+        self.worker.post_command(lambda: self.atem.set_dsk_enabled(enabled))
+        self._append_log(f"🏷️ ATEM DSK0 (하단 자막/로고): {'ON AIR' if enabled else 'OFF'}")
 
     def _on_toggle_atem_ftb(self) -> None:
-        self.atem.toggle_fade_to_black(self.state_machine.config.transition_duration_sec)
-        self.btn_atem_ftb.setChecked(self.atem.ftb_active)
-        append_log_preserving_scroll(
-            self.txt_friendly_log,
-            f"🌑 ATEM 부드러운 암전(Fade-to-Black): {'작동 중(암전)' if self.atem.ftb_active else '해제됨(정상 방송)'}",
-        )
+        self.worker.post_command(lambda: self.atem.toggle_fade_to_black(self.state_machine.config.transition_duration_sec))
+        self._append_log(f"🌑 Fade-to-Black (FTB): {'암전 작동' if not self.atem.ftb_active else '암전 해제'}")
 
     def _on_toggle_atem_afv(self) -> None:
         enabled = self.btn_atem_afv.isChecked()
-        self.atem.set_afv_enabled(enabled)
-        append_log_preserving_scroll(
-            self.txt_friendly_log,
-            f"🔊 ATEM 오디오 따라가기(AFV): {'켜짐(카메라 전환 시 해당 마이크 소리 연동)' if enabled else '고정 오디오 모드'}",
-        )
+        self.btn_atem_afv.setText("🔊 ATEM AFV [ON — 카메라별 오디오 연동]" if enabled else "🔊 ATEM AFV [OFF — 밴드공연 마스터 고정 권장]")
+        self.worker.post_command(lambda: self.atem.set_afv_enabled(enabled))
+
+    def _on_cam_role_changed(self, cid: int) -> None:
+        role = str(self.cam_role_combos[cid].currentData() or "WIDE")
+        self.worker.post_command(lambda: self.scorer.set_camera_role(cid, role))
+        self._append_log(f"🎯 [{cid}번 카메라] 역할을 [{CAMERA_ROLE_LABELS_KR.get(role, role)}](으)로 변경했습니다.")
+
+    def _on_toggle_cam_lock(self, cid: int) -> None:
+        checked = self.cam_lock_btns[cid].isChecked()
+        for other_id, btn in self.cam_lock_btns.items():
+            if other_id != cid:
+                btn.blockSignals(True)
+                btn.setChecked(False)
+                btn.blockSignals(False)
+        target = cid if checked else None
+        self.worker.post_command(lambda: self.state_machine.set_locked_cam(target))
+        self._append_log(f"📌 [{cid}번 카메라] 핀 고정 {'설정 (Lock)' if checked else '해제 (Unlock)'}")
+
+    def _toggle_lock_current_program(self) -> None:
+        cur = self.state_machine.program_cam
+        if cur in self.cam_lock_btns:
+            self.cam_lock_btns[cur].click()
+
+    def _on_toggle_cam_exclude(self, cid: int) -> None:
+        excluded = self.cam_mute_btns[cid].isChecked()
+        self.worker.post_command(lambda: self.state_machine.set_camera_excluded(cid, excluded))
+        self._append_log(f"🚫 [{cid}번 카메라] AI 후보에서 {'임시 제외 (Muted)' if excluded else '복귀 (Active)'}")
+
+    def _on_select_preview_cam(self, cid: int) -> None:
+        def _set_pvw() -> None:
+            self.state_machine.preview_cam = cid
+            self.switcher_hub.sync_bus(self.state_machine.program_cam, cid, switched=False)
+
+        self.worker.post_command(_set_pvw)
+        self._update_me_bus_buttons(self.state_machine.program_cam, cid)
+        self._append_log(f"🟢 Preview 대기 화면을 [{cid}번 카메라]로 설정했습니다.")
+
+    def _manual_cut(self, target_cam: int, force_style: Optional[str] = None) -> None:
+        prev_cam = self.state_machine.program_cam
+        cfg_mode = self.state_machine.config.transition_mode
+        if force_style == "AUTO":
+            eff_style = "MIX" if cfg_mode in ("AI_AUTO", "CUT") else cfg_mode
+        elif force_style == "CUT":
+            eff_style = "CUT"
+        else:
+            eff_style = "MIX" if cfg_mode == "AI_AUTO" else cfg_mode
+
+        def _do_cut() -> None:
+            t = (self.ingestor.frame_idx % 1200) / float(FPS)
+            dec = self.state_machine.manual_cut(target_cam, t, style=eff_style, active_cam_count=len(self.active_channels))
+            self.switcher_hub.sync_bus(
+                dec.program_cam,
+                dec.preview_cam,
+                switched=True,
+                reason="PD Manual Switch",
+                effective_style=eff_style,
+            )
+
+        self.worker.post_command(_do_cut)
+        if prev_cam != target_cam and eff_style != "CUT":
+            self.trans_from_cam = prev_cam
+            self.trans_style = eff_style
+            self.trans_start_wall = time.perf_counter()
+        self._update_me_bus_buttons(target_cam, prev_cam if prev_cam != target_cam else self.state_machine.preview_cam)
+        self._append_log(f"👆 [PD 수동 전환] CAM {target_cam} ({eff_style})")
 
     # =========================================================================
-    # Per-Slot Source Binding & Controls
+    # Per-Slot Source Binding & Switcher Platform Connections
     # =========================================================================
 
     def _populate_slot_combo(self, cmb: QComboBox, cid: int) -> None:
         cmb.blockSignals(True)
         cmb.clear()
-        real_name = Path(REAL_CONCERT_DEFAULT_FILES[cid]).name
-        cmb.addItem(f"🎸 실제 공연 1분 영상 ({real_name})", ("real_mp4", REAL_CONCERT_DEFAULT_FILES[cid]))
-        cmb.addItem(f"🖥️ ATEM 멀티뷰 #{cid}번 구역 크롭", ("multiview_roi", cid))
+        if self.has_bundled_real_mp4s:
+            real_name = Path(REAL_CONCERT_DEFAULT_FILES[cid]).name
+            cmb.addItem(f"🎸 실제공연 MP4 ({real_name})", ("real_mp4", REAL_CONCERT_DEFAULT_FILES[cid]))
+        else:
+            cmb.addItem("⬛ 신호 대기 (검정 화면 — 장비/파일 선택)", ("black_standby", cid))
+        cmb.addItem(f"🖥️ ATEM 멀티뷰 #{cid}", ("multiview_roi", cid))
         for dev in self.discovered_devices:
-            cmb.addItem(f"🎥 장비 직결: {dev.friendly_name} (#{dev.index})", ("direct_device", dev.index, dev.friendly_name))
-        cmb.addItem(f"🎭 가상 공연 시뮬레이터 #{cid}번", ("synthetic", cid))
-        cmb.addItem("🚫 연결 안 함 (꺼짐 / 자동 제외)", ("disabled", 0))
+            cmb.addItem(f"🎥 {dev.friendly_name} (#{dev.index})", ("direct_device", dev.index, dev.friendly_name))
+        if not self.is_frozen:
+            cmb.addItem(f"🎭 가상 시뮬 #{cid}", ("synthetic", cid))
+        cmb.addItem("🚫 꺼짐 (OFF)", ("disabled", 0))
         cmb.blockSignals(False)
 
     def _on_slot_source_combo_changed(self, cid: int) -> None:
-        cmb = self.cam_source_combos[cid]
-        data = cmb.currentData()
+        data = self.cam_source_combos[cid].currentData()
         if not data:
             return
         kind = data[0]
-        if kind == "real_mp4":
-            b = self.ingestor.bind_camera_slot(cid, "video_file", file_path=data[1])
-        elif kind == "multiview_roi":
-            b = self.ingestor.bind_camera_slot(cid, "multiview_roi", multiview_slot=int(data[1]))
-        elif kind == "direct_device":
-            b = self.ingestor.bind_camera_slot(cid, "direct_device", device_index=int(data[1]), device_name=str(data[2]))
-        elif kind == "synthetic":
-            b = self.ingestor.bind_camera_slot(cid, "synthetic")
-        elif kind == "custom_mp4":
-            b = self.ingestor.bind_camera_slot(cid, "video_file", file_path=data[1])
-        else:
-            b = self.ingestor.bind_camera_slot(cid, "disabled")
 
-        self.active_channels = sorted(list(self.ingestor.active_channels))
+        def _bind() -> None:
+            if kind in ("real_mp4", "custom_mp4"):
+                self.ingestor.bind_camera_slot(cid, "video_file", file_path=data[1])
+            elif kind == "black_standby":
+                self.ingestor.bind_camera_slot(cid, "black_standby")
+            elif kind == "multiview_roi":
+                self.ingestor.bind_camera_slot(cid, "multiview_roi", multiview_slot=int(data[1]))
+            elif kind == "direct_device":
+                self.ingestor.bind_camera_slot(cid, "direct_device", device_index=int(data[1]), device_name=str(data[2]))
+            elif kind == "synthetic":
+                self.ingestor.bind_camera_slot(cid, "synthetic")
+            else:
+                self.ingestor.bind_camera_slot(cid, "disabled")
+            self.active_channels = sorted(list(self.ingestor.active_channels))
+            self.worker.active_channels = list(self.active_channels)
+
+        self.worker.post_command(_bind)
         if not self.system_running:
             self._render_standby_screens()
-        append_log_preserving_scroll(
-            self.txt_friendly_log, f"🔧 [{cid}번 카메라] 연결 소스를 [{b.display_label}](으)로 설정했습니다."
-        )
 
     def _pick_custom_mp4_for_slot(self, cid: int) -> None:
         fpath, _ = QFileDialog.getOpenFileName(
             self,
-            f"{cid}번 카메라에 배치할 동영상(MP4) 파일 선택",
+            f"CAM {cid} MP4 파일 선택",
             str(Path("data/real_concert").resolve()),
             "Video Files (*.mp4 *.mov *.avi *.mkv *.webm)",
         )
@@ -1344,43 +1682,37 @@ class OBSDirectorWindow(QMainWindow):
             return
         cmb = self.cam_source_combos[cid]
         cmb.blockSignals(True)
-        cmb.insertItem(0, f"🎬 지정 파일 ({Path(fpath).name})", ("custom_mp4", fpath))
+        cmb.insertItem(0, f"🎬 {Path(fpath).name}", ("custom_mp4", fpath))
         cmb.setCurrentIndex(0)
         cmb.blockSignals(False)
-        self.ingestor.bind_camera_slot(cid, "video_file", file_path=fpath)
-        self.active_channels = sorted(list(self.ingestor.active_channels))
-        append_log_preserving_scroll(
-            self.txt_friendly_log, f"📂 [{cid}번 카메라]에 [{Path(fpath).name}] 파일을 배치했습니다."
-        )
+        self.worker.post_command(lambda: self.ingestor.bind_camera_slot(cid, "video_file", file_path=fpath))
+        self._append_log(f"📂 [CAM {cid}] 파일 지정: {Path(fpath).name}")
 
     def _load_real_concert_mp4_preset(self) -> None:
         prepare_real_concert_4cam_mp4s("data/real_concert")
-        self.ingestor.set_mode("real_concert_mp4")
+        self.worker.post_command(lambda: (self.ingestor.set_mode("real_concert_mp4"), self._auto_load_mp4_audio_for_current_mode()))
         for cid in range(1, 5):
             cmb = self.cam_source_combos[cid]
             cmb.blockSignals(True)
             cmb.setCurrentIndex(0 if cid in self.active_channels else cmb.count() - 1)
             cmb.blockSignals(False)
-        append_log_preserving_scroll(
-            self.txt_friendly_log, "🎸 실제 공연 1분 멀티캠(cam1~4_real_*.mp4) 4개 파일을 각 카메라에 배치했습니다."
-        )
+        self._append_log("🎸 실제 공연 1분 멀티캠 MP4 + 실음원 트랙을 일괄 배치했습니다.")
 
     def _load_atem_multiview_preset(self) -> None:
-        self.ingestor.set_mode("multiview_crop")
+        self.worker.post_command(lambda: self.ingestor.set_mode("multiview_crop"))
         for cid in range(1, 5):
             cmb = self.cam_source_combos[cid]
             cmb.blockSignals(True)
             cmb.setCurrentIndex(1 if cid in self.active_channels else cmb.count() - 1)
             cmb.blockSignals(False)
-        append_log_preserving_scroll(
-            self.txt_friendly_log, "🖥️ ATEM 10분할 멀티뷰 자동 크롭 모드로 설정했습니다."
-        )
+        self._append_log("🖥️ ATEM 10분할 멀티뷰 자동 크롭 모드로 전환했습니다.")
 
     def _apply_cam_count_preset(self, active_cams: List[int], clicked_btn: QPushButton) -> None:
         for b in (self.btn_p2, self.btn_p3, self.btn_p4):
             b.setChecked(b is clicked_btn)
-        self.active_channels = active_cams
-        self.ingestor.set_active_channels(self.active_channels)
+        self.active_channels = list(active_cams)
+        self.worker.active_channels = list(active_cams)
+        self.worker.post_command(lambda: self.ingestor.set_active_channels(active_cams))
         for cid in range(1, 5):
             cmb = self.cam_source_combos[cid]
             cmb.blockSignals(True)
@@ -1391,67 +1723,59 @@ class OBSDirectorWindow(QMainWindow):
             cmb.blockSignals(False)
         if not self.system_running:
             self._render_standby_screens()
-        append_log_preserving_scroll(
-            self.txt_friendly_log, f"📹 카메라 대수 변경: 총 {len(active_cams)}대 ({active_cams}) 카메라만 사용합니다."
-        )
+        self._append_log(f"📹 활성 카메라 대수 변경: {len(active_cams)}대 ({active_cams})")
 
-    def _on_toggle_ai_director(self) -> None:
-        enabled = self.btn_ai_toggle.isChecked()
-        self.state_machine.auto_director_enabled = enabled
-        self.btn_ai_toggle.setText("🤖 AI 자동 화면전환 [켜짐 ON]" if enabled else "✋ 수동 전환 모드 [AI 꺼짐]")
-
-    def _manual_cut(self, target_cam: int, force_style: Optional[str] = None) -> None:
-        prev_cam = self.state_machine.program_cam
-        t = (self.ingestor.frame_idx % 1200) / float(FPS)
-        if force_style == "AUTO":
-            cfg_mode = self.state_machine.config.transition_mode
-            eff_style = "MIX" if cfg_mode in ("AI_AUTO", "CUT") else cfg_mode
-        elif force_style == "CUT":
-            eff_style = "CUT"
-        else:
-            cfg_mode = self.state_machine.config.transition_mode
-            eff_style = "MIX" if cfg_mode == "AI_AUTO" else cfg_mode
-
-        dec = self.state_machine.manual_cut(target_cam, t, style=eff_style)
-        self.atem.sync_switcher_bus(
-            dec.program_cam,
-            dec.preview_cam,
-            switched=True,
-            reason="사용자 수동 전환",
-            effective_style=eff_style,
-        )
-        if prev_cam != dec.program_cam and eff_style != "CUT":
-            self.trans_from_cam = prev_cam
-            self.trans_style = eff_style
-            self.trans_start_wall = time.perf_counter()
-
-        append_log_preserving_scroll(
-            self.txt_friendly_log,
-            f"👆 [{target_cam}번 카메라]로 화면을 전환했습니다 (효과: {eff_style}).",
-        )
+    def _on_platform_changed(self) -> None:
+        plat = str(self.cmb_platform.currentData() or "ATEM")
+        self.worker.post_command(lambda: self.switcher_hub.set_platform(plat))
+        self.lbl_switcher_pill.setText(f"● {plat}")
+        self._append_log(f"🔌 스위처 제어 플랫폼 전환: {plat}")
 
     def _connect_atem_switcher(self) -> None:
         ip = self.txt_ip.text().strip()
-        ok = self.atem.connect_hardware(ip)
-        if ok:
-            append_log_preserving_scroll(
-                self.txt_friendly_log, f"🎉 실제 ATEM Mini Pro 스위처({ip})에 연결되었습니다!"
-            )
-        else:
-            append_log_preserving_scroll(
-                self.txt_friendly_log,
-                f"ℹ️ 현재 네트워크에서 실제 ATEM({ip}) 응답이 없어 가상 스위처(Mock) 모드로 안전하게 동작합니다.",
+
+        def _conn() -> None:
+            ok = self.atem.connect_hardware(ip)
+            txt = f"● ATEM LIVE ({ip})" if ok else f"● ATEM Mock ({ip})"
+            QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(txt))
+            self.worker.log_event.emit(
+                f"🎉 실제 ATEM Mini Pro({ip}) 연결 성공!" if ok else f"ℹ️ ATEM({ip}) 미응답 — 안전 Mock 모드로 동작 중"
             )
 
+        self.worker.post_command(_conn)
+
+    def _connect_vmix(self) -> None:
+        raw = self.txt_vmix.text().strip()
+        host, port = (raw.split(":") + ["8088"])[:2]
+
+        def _conn() -> None:
+            ok = self.switcher_hub.vmix.connect(host, int(port))
+            if ok:
+                self.switcher_hub.set_platform("VMIX")
+                QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(f"● vMix LIVE ({host}:{port})"))
+            self.worker.log_event.emit(f"📺 {self.switcher_hub.vmix.last_command}")
+
+        self.worker.post_command(_conn)
+
+    def _connect_obs(self) -> None:
+        raw = self.txt_obs.text().strip()
+        host, port = (raw.split(":") + ["4455"])[:2]
+        pw = self.txt_obs_pw.text()
+
+        def _conn() -> None:
+            ok = self.switcher_hub.obs.connect(host, int(port), pw)
+            if ok:
+                self.switcher_hub.set_platform("OBS")
+                QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(f"● OBS LIVE ({host}:{port})"))
+            self.worker.log_event.emit(f"🎥 {self.switcher_hub.obs.last_command}")
+
+        self.worker.post_command(_conn)
+
     def _run_friendly_benchmark(self) -> None:
-        append_log_preserving_scroll(
-            self.txt_friendly_log, "\n[🎯 동일 공연 장면(2대·3대·4대) AI 카메라 선택 정확도 채점 결과]"
-        )
-        for label, chans in [
-            ("2대 연결(1·2번)", [1, 2]),
-            ("3대 연결(1·2·3번)", [1, 2, 3]),
-            ("4대 연결(1~4번)", [1, 2, 3, 4]),
-        ]:
+        self.tabs.setCurrentIndex(3)
+        self._append_log("\n[🎯 동일 공연 장면(2대·3대·4대) AI 카메라 선택 벤치마크]")
+        QApplication.processEvents()
+        for label, chans in [("2대(1·2번)", [1, 2]), ("3대(1~3번)", [1, 2, 3]), ("4대(1~4번)", [1, 2, 3, 4])]:
             rep = run_full_scene_benchmark(
                 vision_cfg=self.scorer.config,
                 rule_cfg=self.state_machine.config,
@@ -1459,144 +1783,207 @@ class OBSDirectorWindow(QMainWindow):
                 active_channels=chans,
             )
             m = rep["metrics"]
-            append_log_preserving_scroll(
-                self.txt_friendly_log,
-                f"• {label}: 베스트 샷 정확도 {m['gt_alignment_accuracy_pct']}% | "
-                f"흔들림/무신호 차단율 {m['blur_avoidance_rate_pct']}% | 평균 {m['mean_shot_duration_sec']}초 유지",
+            self._append_log(
+                f"• {label}: 베스트 샷 일치 {m['gt_alignment_accuracy_pct']}% | "
+                f"블러/무신호 차단 {m['blur_avoidance_rate_pct']}% | 평균 {m['mean_shot_duration_sec']}초"
             )
 
-    def _translate_reason_to_friendly_korean(self, state: str, pgm: int, dur: float, style: str) -> str:
-        if state == "HOLD_LOCKED":
-            return f"현재 {pgm}번 카메라 방송 중 ({dur:.1f}초째 유지 — 깜빡임 방지 보호 중 | 효과: {style})"
-        if state == "BEAT_ARMED":
-            return f"다음 베스트 카메라 준비 완료! 음악 박자에 맞춰 전환합니다"
-        if state == "FORCED_ROTATION":
-            return f"최대 순환 시간 도달 ➔ {pgm}번 카메라로 부드럽게 순환 ({style})"
-        if state == "EMERGENCY_CUT":
-            return f"흔들림 감지 ➔ 선명한 {pgm}번 카메라로 즉각 보호 전환 (CUT)"
-        return f"현재 {pgm}번 카메라가 가장 구도와 움직임이 좋아 방송 송출 중 ({dur:.1f}초째)"
+    # =========================================================================
+    # UI Frame Paint Callback (Receives FramePacket from DirectorWorkerThread)
+    # =========================================================================
 
-    def _tick_frame(self) -> None:
+    def _on_frame_packet(self, pkt: FramePacket) -> None:
         if not self.system_running:
             return
+        self._last_packet = pkt
+        dec = pkt.decision
+        af = pkt.audio_features
 
-        t0 = time.perf_counter()
-        t = (self.ingestor.frame_idx % 1200) / float(FPS)
-        prev_pgm = self.state_machine.program_cam
-        channels, meta, _ = self.ingestor.read_next()
-        audio_feat = self.audio.analyze(t, meta)
-        metrics = self.scorer.score_all_channels(
-            channels,
-            audio_bonuses=audio_feat.camera_audio_bonuses,
-            active_channels=self.active_channels,
-        )
-        decision = self.state_machine.step(
-            t,
-            metrics,
-            is_beat_peak=audio_feat.is_beat_peak,
-            active_channels=self.active_channels,
-        )
-        self.atem.sync_switcher_bus(
-            program_cam=decision.program_cam,
-            preview_cam=decision.preview_cam,
-            switched=decision.switched,
-            reason=decision.switch_reason,
-            effective_style=decision.recommended_transition,
-        )
-
-        if decision.switched and prev_pgm != decision.program_cam:
-            self.trans_from_cam = prev_pgm
-            self.trans_style = decision.recommended_transition
+        if dec.switched and pkt.prev_program_cam != dec.program_cam:
+            self.trans_from_cam = pkt.prev_program_cam
+            self.trans_style = dec.recommended_transition
             self.trans_start_wall = time.perf_counter()
 
-        # Smooth FTB alpha update
-        target_ftb = 1.0 if self.atem.ftb_active else 0.0
+        # Smooth FTB alpha
+        target_ftb = 1.0 if pkt.atem_ftb else 0.0
         self.ftb_visual_alpha += (target_ftb - self.ftb_visual_alpha) * 0.18
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.lbl_master_status.setText(
-            f"🟢 [실시간 가동 중 ({elapsed_ms:.1f}ms)] 활성 카메라 {decision.active_cam_count}대 중 "
-            f"{decision.program_cam}번 카메라 송출 중 (ATEM 효과: {self.atem.last_executed_style})"
+        # Top telemetry pills
+        beat_dot = "●" if (af.is_beat_peak or af.is_beat_anticipated) else "○"
+        bpm_txt = f"🥁 {af.bpm:.0f} BPM {beat_dot}" if af.bpm > 30 else "🥁 -- BPM"
+        self.lbl_bpm_pill.setText(bpm_txt)
+        if af.is_beat_peak or af.is_beat_anticipated:
+            self.lbl_bpm_pill.setStyleSheet(
+                "background-color: #9a3412; border: 1px solid #fb923c; border-radius: 4px; padding: 3px 6px; color: #ffffff; font-weight: bold;"
+            )
+        else:
+            self.lbl_bpm_pill.setStyleSheet(
+                "background-color: #141821; border: 1px solid #334155; border-radius: 4px; padding: 3px 6px; color: #cbd5e1; font-weight: bold;"
+            )
+
+        sec_colors = {
+            "QUIET": ("#1e293b", "#94a3b8", "SECTION: QUIET"),
+            "GROOVE": ("#1e3a5f", "#60a5fa", "SECTION: GROOVE"),
+            "CLIMAX": ("#7f1d1d", "#fca5a5", "🔥 CLIMAX"),
+            "SOLO": ("#7c2d12", "#fdba74", "🎸 SOLO BOOST"),
+        }
+        bg_c, fg_c, sec_lbl = sec_colors.get(af.song_section, sec_colors["GROOVE"])
+        self.lbl_section_pill.setText(sec_lbl)
+        self.lbl_section_pill.setStyleSheet(
+            f"background-color: {bg_c}; border: 1px solid {fg_c}; border-radius: 4px; padding: 3px 6px; color: {fg_c}; font-weight: bold;"
         )
 
+        dry_tag = " [DRY-RUN]" if pkt.atem_dry_run else ""
+        self.lbl_master_status.setText(
+            f"🟢 ON AIR ({pkt.elapsed_ms:.1f}ms){dry_tag} | CAM {dec.program_cam} 송출 ({pkt.atem_style}) | 오디오: {af.source_mode}"
+        )
+
+        # Update Stereo Master VU Meter
+        self.vu_meter.update_levels(
+            left_db=af.left_dbfs,
+            right_db=af.right_dbfs,
+            peak_l_db=af.peak_l_dbfs,
+            peak_r_db=af.peak_r_dbfs,
+            is_clipping=af.is_clipping,
+            bands=af.band_energies,
+            source_tag=af.source_mode.upper(),
+        )
+
+        # Update 4 Multiview Camera Cards
         hud_frames: Dict[int, np.ndarray] = {}
         for cid in range(1, 5):
-            m = metrics[cid]
+            m = pkt.metrics[cid]
+            is_locked = dec.locked_cam == cid
+            is_excl = cid in self.state_machine.excluded_cams
             hud = draw_friendly_camera_hud(
-                channels[cid],
+                pkt.channels[cid],
                 m,
-                is_program=(cid == decision.program_cam),
-                is_preview=(cid == decision.preview_cam),
-                solo_active=(audio_feat.solo_cam_id == cid),
+                is_program=(cid == dec.program_cam),
+                is_preview=(cid == dec.preview_cam),
+                solo_active=(af.solo_cam_id == cid),
+                show_overlay=self.show_mv_hud,
+                is_locked=is_locked,
+                is_excluded=is_excl,
             )
             hud_frames[cid] = hud
-            self.cam_img_labels[cid].setPixmap(bgr_to_qpixmap(hud, 330, 168))
+            self.cam_img_labels[cid].setPixmap(bgr_to_qpixmap(hud, CAM_UI_W, CAM_UI_H))
+
+            pb_f, pb_m, pb_a = self.cam_mini_bars[cid]
+            pb_f.setValue(int(round(m.framing_score * 100)))
+            pb_m.setValue(int(round(m.motion_score * 100)))
+            pb_a.setValue(int(round(m.audio_bonus * 100)))
 
             if not m.enabled or not m.has_signal:
-                self.cam_badge_labels[cid].setText("🔌 꺼짐 (자동 제외)")
+                self.cam_badge_labels[cid].setText("🔌 꺼짐")
                 self.cam_badge_labels[cid].setStyleSheet("color: #64748b;")
-                self.cam_cards[cid].setStyleSheet("QGroupBox { border: 1px dashed #323746; }")
+                self.cam_cards[cid].setStyleSheet("QGroupBox { border: 1px dashed #2d3344; }")
             else:
-                score_100 = int(round(m.composite_score * 100))
-                if m.is_blurry:
-                    self.cam_badge_labels[cid].setText("⚠️ 흔들림 제외")
+                s100 = int(round(m.composite_score * 100))
+                if is_excl:
+                    self.cam_badge_labels[cid].setText("🚫 제외됨")
+                    self.cam_badge_labels[cid].setStyleSheet("color: #94a3b8; font-weight: bold;")
+                elif is_locked:
+                    self.cam_badge_labels[cid].setText(f"📌 고정 ({s100})")
+                    self.cam_badge_labels[cid].setStyleSheet("color: #60a5fa; font-weight: bold;")
+                elif m.is_blurry:
+                    self.cam_badge_labels[cid].setText("⚠️ 블러 제외")
                     self.cam_badge_labels[cid].setStyleSheet("color: #f87171; font-weight: bold;")
-                elif score_100 >= 65:
-                    self.cam_badge_labels[cid].setText(f"✨ 베스트 ({score_100}점)")
+                elif getattr(m, "is_panning", False):
+                    self.cam_badge_labels[cid].setText("🔄 패닝 보호")
+                    self.cam_badge_labels[cid].setStyleSheet("color: #fbbf24; font-weight: bold;")
+                elif cid == dec.program_cam:
+                    self.cam_badge_labels[cid].setText(f"🔴 ON AIR ({s100})")
+                    self.cam_badge_labels[cid].setStyleSheet("color: #f87171; font-weight: bold;")
+                elif cid == dec.preview_cam:
+                    self.cam_badge_labels[cid].setText(f"🟢 NEXT ({s100})")
                     self.cam_badge_labels[cid].setStyleSheet("color: #4ade80; font-weight: bold;")
                 else:
-                    self.cam_badge_labels[cid].setText(f"👌 양호 ({score_100}점)")
+                    self.cam_badge_labels[cid].setText(f"✨ {s100}점")
                     self.cam_badge_labels[cid].setStyleSheet("color: #93c5fd; font-weight: bold;")
 
-                if cid == decision.program_cam:
+                if cid == dec.program_cam:
                     self.cam_cards[cid].setStyleSheet("QGroupBox { border: 2px solid #e5252a; }")
-                elif cid == decision.preview_cam:
+                elif cid == dec.preview_cam:
                     self.cam_cards[cid].setStyleSheet("QGroupBox { border: 2px solid #22c55e; }")
+                elif is_locked:
+                    self.cam_cards[cid].setStyleSheet("QGroupBox { border: 2px solid #3b82f6; }")
                 else:
-                    self.cam_cards[cid].setStyleSheet("QGroupBox { border: 1px solid #323746; }")
+                    self.cam_cards[cid].setStyleSheet("QGroupBox { border: 1px solid #2d3344; }")
 
-        # Render Preview Monitor
-        self.lbl_pvw_screen.setPixmap(bgr_to_qpixmap(hud_frames[decision.preview_cam], 455, 225))
+        # Update Preview Monitor (exact 16:9)
+        pvw_frame = hud_frames[dec.preview_cam] if self.show_mv_hud else pkt.channels[dec.preview_cam]
+        self.lbl_pvw_screen.setPixmap(bgr_to_qpixmap(pvw_frame, PVW_W, PVW_H))
+        pvw_role = pkt.metrics[dec.preview_cam].camera_role
+        self.lbl_pvw_desc.setText(f"🟢 NEXT: CAM {dec.preview_cam} [{pvw_role}] (점수차 {dec.candidate_score_gap:+.2f})")
 
-        # Render Program Monitor with Smooth ATEM Transition (MIX / DIP / WIPE / DVE), PiP, and FTB
+        # Update Program Monitor (Clean Feed 16:9 by default; optional AI HUD toggle)
         dur_sec = max(0.15, self.state_machine.config.transition_duration_sec)
-        trans_progress = (
-            (time.perf_counter() - self.trans_start_wall) / dur_sec
-            if self.trans_from_cam is not None
-            else 1.0
-        )
-        from_frame = hud_frames.get(self.trans_from_cam) if self.trans_from_cam is not None else None
+        if self.manual_tbar_alpha > 0.02:
+            trans_progress = self.manual_tbar_alpha
+            from_cam = dec.program_cam
+            to_cam = dec.preview_cam
+            use_style = "MIX" if self.state_machine.config.transition_mode in ("AI_AUTO", "CUT") else self.state_machine.config.transition_mode
+        else:
+            trans_progress = (
+                (time.perf_counter() - self.trans_start_wall) / dur_sec
+                if self.trans_from_cam is not None
+                else 1.0
+            )
+            from_cam = self.trans_from_cam if self.trans_from_cam is not None else dec.program_cam
+            to_cam = dec.program_cam
+            use_style = self.trans_style
+            if 0.0 < trans_progress < 1.0 and use_style != "CUT":
+                self.tbar.set_visual_position(trans_progress)
+            else:
+                self.tbar.set_visual_position(0.0)
+
+        src_dict = hud_frames if self.show_pgm_hud else pkt.channels
+        from_frame = src_dict.get(from_cam) if (self.trans_from_cam is not None or self.manual_tbar_alpha > 0.02) else None
         pgm_composite = render_atem_program_composite(
             from_bgr=from_frame,
-            to_bgr=hud_frames[decision.program_cam],
-            style=self.trans_style,
+            to_bgr=src_dict[to_cam],
+            style=use_style,
             progress=trans_progress,
-            pip_enabled=self.atem.pip_enabled,
-            pip_bgr=channels.get(decision.preview_cam),
+            pip_enabled=pkt.atem_pip,
+            pip_bgr=pkt.channels.get(dec.preview_cam),
             ftb_alpha=self.ftb_visual_alpha,
+            dsk_enabled=pkt.atem_dsk,
         )
-        self.lbl_pgm_screen.setPixmap(bgr_to_qpixmap(pgm_composite, 455, 225))
+        self.lbl_pgm_screen.setPixmap(bgr_to_qpixmap(pgm_composite, PGM_W, PGM_H))
 
-        self.lbl_pvw_desc.setText(f"🟢 다음 대기 화면: {decision.preview_cam}번 카메라")
-        friendly_pgm_msg = self._translate_reason_to_friendly_korean(
-            decision.state,
-            decision.program_cam,
-            decision.current_shot_duration,
-            self.atem.last_executed_style,
+        # Feed native high-res 16:9 Clean Program directly to Pop-Out Window for vMix / OBS capture
+        if self.popout_win.isVisible():
+            hires_dict = pkt.hires_channels or pkt.channels
+            hr_from = hires_dict.get(from_cam) if (self.trans_from_cam is not None or self.manual_tbar_alpha > 0.02) else None
+            hr_to = hires_dict[to_cam]
+            popout_comp = render_atem_program_composite(
+                from_bgr=hr_from,
+                to_bgr=hr_to,
+                style=use_style,
+                progress=trans_progress,
+                pip_enabled=pkt.atem_pip,
+                pip_bgr=hires_dict.get(dec.preview_cam),
+                ftb_alpha=self.ftb_visual_alpha,
+                dsk_enabled=pkt.atem_dsk,
+            )
+            self.popout_win.update_frame(popout_comp)
+        pgm_role = pkt.metrics[dec.program_cam].camera_role
+        self.lbl_pgm_desc.setText(
+            f"🔴 ON AIR: CAM {dec.program_cam} [{pgm_role}] — {dec.switch_reason[:48]}"
         )
-        self.lbl_pgm_desc.setText(f"🔴 {friendly_pgm_msg}")
 
-        max_h = max(1.0, self.state_machine.config.max_hold_sec)
-        pct = min(100, int((decision.current_shot_duration / max_h) * 100))
-        self.bar_hold.setValue(pct)
+        # Update dynamic effective hold gauge & ATEM M/E Bus LEDs
+        eff_max = max(1.0, dec.effective_max_hold)
+        self.bar_hold.setValue(min(100, int((dec.current_shot_duration / eff_max) * 100)))
         self.lbl_hold_friendly.setText(
-            f"⏱️ 유지: {decision.current_shot_duration:.1f}초 (최소 {self.state_machine.config.min_hold_sec:.1f}s ~ 최대 {max_h:.1f}s)"
+            f"⏱️ {dec.current_shot_duration:.1f}s (최소 {dec.effective_min_hold:.1f}s ~ 최대 {eff_max:.1f}s | {dec.song_section})"
         )
+        self._update_me_bus_buttons(dec.program_cam, dec.preview_cam)
 
-        if decision.switched:
-            append_log_preserving_scroll(
-                self.txt_friendly_log,
-                f"🎬 [{t:04.1f}초] AI가 [{decision.program_cam}번 카메라]로 전환했습니다 (ATEM 효과: {decision.recommended_transition}).",
+        if dec.switched:
+            self._append_log(
+                f"🎬 [{pkt.timestamp:05.1f}s | {af.bpm:.0f}BPM | {dec.song_section}] "
+                f"CAM {pkt.prev_program_cam} ➔ CAM {dec.program_cam} ({dec.recommended_transition}) — {dec.switch_reason}"
             )
 
 

@@ -3,22 +3,22 @@ ATEM Mini Pro Switcher Controller (`src/atem/controller.py`).
 
 Supports:
   1. `MockATEMSwitcher`: Full in-memory hardware state simulator (Program/Preview tally,
-     Cut / Mix / Dip / Wipe / DVE Auto transition logs, PiP DVE Keyer, Fade-to-Black, AFV).
-  2. `PyATEMMaxAdapter`: Real Blackmagic Design ATEM Mini Pro hardware socket control
-     over UDP/IP when `PyATEMMax` is installed and an ATEM IP is reachable:
-       - `execCutME(0)` / `execAutoME(0)`
-       - `setTransitionStyle(0, "mix" | "dip" | "wipe" | "dVE")`
-       - `setTransitionMixRate` / `setTransitionDipRate` / `setTransitionWipeRate` / `setTransitionDVERate`
+     Cut / Mix / Dip / Wipe / DVE Auto transitions, T-Bar position, PiP DVE Keyer, DSK, FTB, AFV).
+  2. `PyATEMMaxAdapter`: Real Blackmagic Design ATEM Mini Pro hardware socket control over UDP/IP:
+       - `execCutME(0)` / `execAutoME(0)` / `setTransitionPosition(0, pos)` (T-Bar 0..10000)
+       - `setTransitionStyle(0, "mix" | "dip" | "wipe" | "dVE")` + matching Rate only
        - `setKeyerType(0, 0, "dVE")`, `setKeyerFillSource(0, 0, cam)`, `setKeyerOnAirEnabled(0, 0, enabled)` (PiP)
+       - `setDownstreamKeyerOnAir(0, enabled)` (DSK Band Logo / Lower Thirds)
        - `setFadeToBlackRate(0, frames)` + `execFadeToBlackME(0)` (FTB)
-       - `setAudioMixerInputMixOption(cam, "afv" | "on")` (Audio-Follow-Video)
+       - Bidirectional hardware state polling (`poll_hardware_state()`) for physical ATEM button sync
+       - Safe Dry-Run Rehearsal Mode (`dry_run=True` suppresses outgoing hardware commands)
 """
 
 from __future__ import annotations
 
 import time
 from dataclasses import asdict, dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -37,13 +37,16 @@ class ATEMStatus:
     afv_enabled: bool
     total_switches: int
     last_command: str
+    dsk_enabled: bool = False
+    tbar_position: float = 0.0
+    dry_run: bool = False
 
     def to_dict(self) -> Dict:
         return asdict(self)
 
 
 class ATEMController:
-    """Unified ATEM Mini Pro controller with PyATEMMax hardware protocol & Mock fallback."""
+    """Unified ATEM Mini Pro controller with bidirectional PyATEMMax hardware protocol & Mock fallback."""
 
     STYLE_TO_PYATEM = {
         "MIX": "mix",
@@ -65,14 +68,25 @@ class ATEMController:
         self.pip_fill_cam: int = 2
         self.ftb_active: bool = False
         self.afv_enabled: bool = False
+        self.dsk_enabled: bool = False
+        self.tbar_position: float = 0.0
+        self.dry_run: bool = False
         self.total_switches = 0
         self.last_command = "INIT MockATEMSwitcher Ready"
         self.command_log: List[Dict] = []
         self._hw_switcher = None
         self._transition_end_time: float = 0.0
+        self._last_health_check: float = 0.0
 
         if prefer_hardware:
             self.connect_hardware(atem_ip)
+
+    def set_dry_run(self, enabled: bool) -> ATEMStatus:
+        """Enables/disables Dry-Run Rehearsal Mode (logs & simulates without firing real ATEM commands)."""
+        self.dry_run = bool(enabled)
+        self.last_command = f"DRY_RUN {'ENABLED (Rehearsal Safe Mode)' if self.dry_run else 'DISABLED (LIVE HW Control)'}"
+        self._append_cmd_log(self.last_command)
+        return self.get_status()
 
     def connect_hardware(self, atem_ip: str) -> bool:
         """Attempts to connect to a physical ATEM Mini Pro via PyATEMMax; falls back to Mock on failure."""
@@ -97,15 +111,70 @@ class ATEMController:
         self._hw_switcher = None
         return False
 
-    def check_connection_health(self) -> bool:
-        """Checks hardware connection status and attempts to reconnect once if disconnected."""
+    def check_connection_health(self, min_interval_sec: float = 3.0) -> bool:
+        """Periodically checks hardware UDP connection health and attempts one auto-reconnect if dropped."""
+        now = time.time()
+        if now - self._last_health_check < min_interval_sec:
+            return self.connected
+        self._last_health_check = now
+
         if self._hw_switcher is not None:
             if not getattr(self._hw_switcher, "connected", False):
-                self.last_command = "Connection lost. Attempting reconnect..."
+                self.last_command = "ATEM connection lost — attempting reconnect..."
+                self._append_cmd_log(self.last_command)
                 self.connect_hardware(self.atem_ip)
             else:
                 self.connected = True
         return self.connected
+
+    def poll_hardware_state(self) -> Optional[Tuple[int, int, bool, float]]:
+        """
+        Bidirectional hardware sync: reads physical ATEM Mini Pro Program/Preview tally,
+        in-transition status, and T-Bar position (0.0..1.0). Returns None in mock mode.
+        """
+        if self._hw_switcher is None or not getattr(self._hw_switcher, "connected", False):
+            return None
+        try:
+            pgm_obj = self._hw_switcher.programInput[0].videoSource
+            pvw_obj = self._hw_switcher.previewInput[0].videoSource
+            pgm = int(getattr(pgm_obj, "value", pgm_obj))
+            pvw = int(getattr(pvw_obj, "value", pvw_obj))
+            in_trans = bool(getattr(self._hw_switcher.transition[0], "inTransition", False))
+            pos_raw = float(getattr(self._hw_switcher.transition[0], "position", 0))
+            pos = max(0.0, min(1.0, pos_raw / 10000.0))
+            self.tbar_position = pos
+            return pgm, pvw, in_trans, pos
+        except Exception:
+            return None
+
+    def set_tbar_position(self, pos_0_to_1: float) -> ATEMStatus:
+        """Drives ATEM Mini Pro M/E 0 manual T-Bar transition position (`0.0` .. `1.0`)."""
+        pos = max(0.0, min(1.0, float(pos_0_to_1)))
+        self.tbar_position = round(pos, 3)
+        raw_pos = int(round(pos * 10000.0))
+
+        if self._hw_switcher is not None and not self.dry_run:
+            try:
+                if hasattr(self._hw_switcher, "setTransitionPosition"):
+                    self._hw_switcher.setTransitionPosition(0, raw_pos)
+            except Exception:
+                pass
+
+        self.last_command = f"ATEM T-BAR ME0: {int(pos * 100)}%"
+        return self.get_status()
+
+    def set_dsk_enabled(self, enabled: bool) -> ATEMStatus:
+        """Toggles ATEM Downstream Keyer 0 (e.g., Band Logo / Song Title Lower Third)."""
+        self.dsk_enabled = bool(enabled)
+        if self._hw_switcher is not None and not self.dry_run:
+            try:
+                if hasattr(self._hw_switcher, "setDownstreamKeyerOnAir"):
+                    self._hw_switcher.setDownstreamKeyerOnAir(0, self.dsk_enabled)
+            except Exception:
+                pass
+        self.last_command = f"ATEM_DSK0 {'ON AIR' if self.dsk_enabled else 'OFF'}"
+        self._append_cmd_log(self.last_command)
+        return self.get_status()
 
     def set_transition_style_and_rate(self, style: str, duration_sec: float = 0.7) -> ATEMStatus:
         """Configures ATEM transition style (`AI_AUTO`, `CUT`, `MIX`, `DIP`, `WIPE`, `DVE`) and duration."""
@@ -114,7 +183,7 @@ class ATEMController:
         self.transition_duration_sec = max(0.2, min(2.5, round(float(duration_sec), 2)))
         frames = max(6, min(75, int(round(self.transition_duration_sec * 30.0))))
 
-        if self._hw_switcher is not None:
+        if self._hw_switcher is not None and not self.dry_run:
             try:
                 resolved_style = "MIX" if self.transition_style in ("AI_AUTO", "CUT") else self.transition_style
                 hw_key = self.STYLE_TO_PYATEM.get(resolved_style, "mix")
@@ -141,7 +210,7 @@ class ATEMController:
         else:
             self.pip_fill_cam = self.preview_input
 
-        if self._hw_switcher is not None:
+        if self._hw_switcher is not None and not self.dry_run:
             try:
                 self._hw_switcher.setKeyerType(0, 0, "dVE")
                 self._hw_switcher.setKeyerFillSource(0, 0, self.pip_fill_cam)
@@ -159,7 +228,7 @@ class ATEMController:
         self.ftb_active = not self.ftb_active
         frames = max(6, min(75, int(round(duration_sec * 30.0))))
 
-        if self._hw_switcher is not None:
+        if self._hw_switcher is not None and not self.dry_run:
             try:
                 if hasattr(self._hw_switcher, "setFadeToBlackRate"):
                     self._hw_switcher.setFadeToBlackRate(0, frames)
@@ -172,11 +241,15 @@ class ATEMController:
         return self.get_status()
 
     def set_afv_enabled(self, enabled: bool) -> ATEMStatus:
-        """Toggles Audio-Follow-Video (`afv`) across ATEM HDMI inputs 1~4."""
+        """
+        Toggles Audio-Follow-Video (`afv`) across HDMI inputs 1~4.
+        Note: For live band concerts, keep AFV OFF (Master FOH Lock) to prevent audio jumps!
+        Note: ATEM Mini Pro uses Fairlight audio internally; PyATEMMax Classic Audio API is guarded safely.
+        """
         self.afv_enabled = bool(enabled)
         mix_opt = "afv" if self.afv_enabled else "on"
 
-        if self._hw_switcher is not None:
+        if self._hw_switcher is not None and not self.dry_run:
             try:
                 for cid in range(1, 5):
                     if hasattr(self._hw_switcher, "setAudioMixerInputMixOption"):
@@ -196,13 +269,20 @@ class ATEMController:
         reason: str = "",
         effective_style: Optional[str] = None,
     ) -> ATEMStatus:
-        """Updates ATEM Preview/Program buses and executes Cut or Auto (`MIX`/`DIP`/`WIPE`/`DVE`) transition."""
+        """Updates ATEM Preview/Program buses and executes Cut or Auto (`MIX`/`DIP`/`WIPE`/`DVE`)."""
         self.preview_input = preview_cam
         if self.pip_enabled:
             self.pip_fill_cam = preview_cam
 
-        if self._hw_switcher is not None and not switched:
-            if time.time() >= self._transition_end_time:
+        hw_in_trans = False
+        if self._hw_switcher is not None and not self.dry_run:
+            try:
+                hw_in_trans = bool(getattr(self._hw_switcher.transition[0], "inTransition", False))
+            except Exception:
+                hw_in_trans = False
+
+        if self._hw_switcher is not None and not self.dry_run and not switched:
+            if (not hw_in_trans) and time.time() >= self._transition_end_time:
                 try:
                     self._hw_switcher.setPreviewInputVideoSource(0, preview_cam)
                     if self.pip_enabled:
@@ -215,7 +295,6 @@ class ATEMController:
             self.program_input = program_cam
             self.total_switches += 1
 
-            # Resolve effective transition style
             if self.transition_style == "AI_AUTO":
                 exec_style = (effective_style or "MIX").upper()
             else:
@@ -226,16 +305,17 @@ class ATEMController:
             self.last_executed_style = exec_style
 
             frames = max(6, min(75, int(round(self.transition_duration_sec * 30.0))))
+            prefix = "[DRY-RUN] " if self.dry_run else ""
             cmd_str = (
-                f"ATEM {exec_style} ({self.transition_duration_sec:.1f}s) ME0: "
+                f"{prefix}ATEM {exec_style} ({self.transition_duration_sec:.1f}s) ME0: "
                 f"Cam {prev_pgm} -> Cam {program_cam} ({reason})"
                 if exec_style != "CUT"
-                else f"ATEM CUT ME0: Cam {prev_pgm} -> Cam {program_cam} ({reason})"
+                else f"{prefix}ATEM CUT ME0: Cam {prev_pgm} -> Cam {program_cam} ({reason})"
             )
             self.last_command = cmd_str
             self._append_cmd_log(cmd_str)
 
-            if self._hw_switcher is not None:
+            if self._hw_switcher is not None and not self.dry_run:
                 try:
                     if exec_style == "CUT":
                         self._hw_switcher.setPreviewInputVideoSource(0, program_cam)
@@ -252,10 +332,9 @@ class ATEMController:
                             self._hw_switcher.setTransitionWipeRate(0, frames)
                         elif exec_style == "DVE":
                             self._hw_switcher.setTransitionDVERate(0, frames)
-                        # Set Preview to target camera and trigger ATEM AUTO transition!
                         self._hw_switcher.setPreviewInputVideoSource(0, program_cam)
                         self._hw_switcher.execAutoME(0)
-                        self._transition_end_time = time.time() + self.transition_duration_sec
+                        self._transition_end_time = time.time() + self.transition_duration_sec + 0.08
                 except Exception:
                     pass
 
@@ -271,8 +350,8 @@ class ATEMController:
                 "style": self.last_executed_style,
             }
         )
-        if len(self.command_log) > 50:
-            self.command_log = self.command_log[-50:]
+        if len(self.command_log) > 80:
+            self.command_log = self.command_log[-80:]
 
     def get_status(self) -> ATEMStatus:
         return ATEMStatus(
@@ -290,4 +369,7 @@ class ATEMController:
             afv_enabled=self.afv_enabled,
             total_switches=self.total_switches,
             last_command=self.last_command,
+            dsk_enabled=self.dsk_enabled,
+            tbar_position=self.tbar_position,
+            dry_run=self.dry_run,
         )

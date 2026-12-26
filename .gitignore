@@ -1,4 +1,3 @@
-@'
 __pycache__/
 *.pyc
 *.pyo
@@ -21,14 +20,13 @@ Thumbs.db
 
 build/
 dist/
+*.spec
 *.egg-info/
 .ipynb_checkpoints/
 *.exe
-data/real_concert/cam1_real_wide.mp4
-data/real_concert/cam2_real_vocal.mp4
-data/real_concert/cam3_real_instrument.mp4
-data/real_concert/cam4_real_roaming.mp4
+
+data/real_concert/*.mp4
+data/synthetic/*.mp4
 
 .idea/
 .vscode/
-'@ | Set-Content .gitignore

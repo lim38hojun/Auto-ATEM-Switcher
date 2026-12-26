@@ -5,6 +5,10 @@ Usage:
   python run_local_director.py
 """
 
+import os
+
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+
 from src.desktop_app import main
 
 

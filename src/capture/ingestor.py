@@ -124,12 +124,14 @@ class MultiCamIngestor:
         multiview_path: Optional[str] = None,
         webcam_index: int = 0,
         active_channels: Optional[Iterable[int]] = None,
+        allow_synthetic_fallback: bool = True,
     ) -> None:
         self.mode = mode
         self.data_dir = Path(data_dir)
         self.quad_paths = quad_paths or {}
         self.multiview_path = multiview_path
         self.webcam_index = webcam_index
+        self.allow_synthetic_fallback = bool(allow_synthetic_fallback)
         self.active_channels: Set[int] = set(active_channels) if active_channels is not None else {1, 2, 3, 4}
         self.frame_idx = 0
         self.fps = float(FPS)
@@ -138,6 +140,7 @@ class MultiCamIngestor:
         self._slot_file_caps: Dict[int, cv2.VideoCapture] = {}
         self._device_caps: Dict[int, cv2.VideoCapture] = {}
         self._mv_cap: Optional[cv2.VideoCapture] = None
+        self.last_hires_channels: Dict[int, np.ndarray] = {}
 
         self._apply_mode_to_slot_bindings(self.mode)
 
@@ -178,6 +181,12 @@ class MultiCamIngestor:
                     display_label=f"MP4 파일 ({Path(fpath).name})",
                     file_path=fpath,
                 )
+            elif mode == "black_standby":
+                self.slot_bindings[cid] = CameraSlotBinding(
+                    cam_id=cid,
+                    source_type="black_standby",
+                    display_label="신호 대기 (검정 화면 — 장비/파일 연결 대기)",
+                )
             elif mode in ("multiview_crop", "live_webcam"):
                 self.slot_bindings[cid] = CameraSlotBinding(
                     cam_id=cid,
@@ -189,8 +198,8 @@ class MultiCamIngestor:
             else:
                 self.slot_bindings[cid] = CameraSlotBinding(
                     cam_id=cid,
-                    source_type="synthetic",
-                    display_label=f"가상 공연 카메라 #{cid}",
+                    source_type="synthetic" if self.allow_synthetic_fallback else "black_standby",
+                    display_label=(f"가상 공연 카메라 #{cid}" if self.allow_synthetic_fallback else "신호 대기 (검정 화면)"),
                 )
 
         self._open_bound_resources()
@@ -331,7 +340,7 @@ class MultiCamIngestor:
                 if ok and mv_f is not None:
                     raw_mv = mv_f
                     mv_cropped = crop_atem_multiview_frame(raw_mv)
-            if mv_cropped is None:
+            if mv_cropped is None and self.allow_synthetic_fallback:
                 needs_synthetic = True
 
         if needs_synthetic:
@@ -352,36 +361,61 @@ class MultiCamIngestor:
             }
 
         if any(b.source_type == "multiview_roi" for b in self.slot_bindings.values()):
-            if mv_cropped is None:
+            if mv_cropped is None and self.allow_synthetic_fallback and synth_frames:
                 pgm = meta["gt_recommended_cams"][0]
                 pvw = meta["gt_recommended_cams"][1] if len(meta["gt_recommended_cams"]) > 1 else pgm
                 raw_mv = compose_atem_10split_multiview(synth_frames, pgm, pvw, meta)
                 mv_cropped = crop_atem_multiview_frame(raw_mv)
 
         channels: Dict[int, np.ndarray] = {}
+        hires_channels: Dict[int, np.ndarray] = {}
         for cid in range(1, 5):
             binding = self.slot_bindings.get(cid)
-            if cid not in self.active_channels or (binding and binding.source_type == "disabled"):
-                channels[cid] = make_no_signal_frame()
+            if cid not in self.active_channels or (binding and binding.source_type in ("disabled", "black_standby")):
+                blk = make_no_signal_frame()
+                channels[cid] = blk
+                hires_channels[cid] = blk
                 continue
 
-            stype = binding.source_type if binding else "synthetic"
+            stype = binding.source_type if binding else "black_standby"
             if stype == "video_file" and cid in self._slot_file_caps:
                 cap = self._slot_file_caps[cid]
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     ok, frame = cap.read()
-                channels[cid] = cv2.resize(frame, (CAM_W, CAM_H)) if (ok and frame is not None) else make_no_signal_frame()
+                if ok and frame is not None:
+                    hires_channels[cid] = frame
+                    channels[cid] = cv2.resize(frame, (CAM_W, CAM_H))
+                else:
+                    blk = make_no_signal_frame()
+                    channels[cid] = blk
+                    hires_channels[cid] = blk
             elif stype == "direct_device" and binding and binding.device_index in self._device_caps:
                 cap = self._device_caps[binding.device_index]
                 ok, frame = cap.read()
-                channels[cid] = cv2.resize(frame, (CAM_W, CAM_H)) if (ok and frame is not None) else make_no_signal_frame()
+                if ok and frame is not None:
+                    hires_channels[cid] = frame
+                    channels[cid] = cv2.resize(frame, (CAM_W, CAM_H))
+                else:
+                    blk = make_no_signal_frame()
+                    channels[cid] = blk
+                    hires_channels[cid] = blk
             elif stype == "multiview_roi" and mv_cropped is not None:
                 slot_idx = binding.multiview_slot if binding else cid
-                channels[cid] = mv_cropped.get(slot_idx, make_no_signal_frame())
+                f_mv = mv_cropped.get(slot_idx, make_no_signal_frame())
+                channels[cid] = f_mv
+                hires_channels[cid] = f_mv
+            elif stype == "synthetic" and self.allow_synthetic_fallback:
+                f_sy = synth_frames.get(cid, make_no_signal_frame())
+                channels[cid] = f_sy
+                hires_channels[cid] = f_sy
             else:
-                channels[cid] = synth_frames.get(cid, make_no_signal_frame())
+                blk = make_no_signal_frame()
+                channels[cid] = blk
+                hires_channels[cid] = blk
+
+        self.last_hires_channels = hires_channels
 
         gt_filtered = [c for c in meta.get("gt_recommended_cams", [1, 2]) if c in self.active_channels]
         if not gt_filtered:
