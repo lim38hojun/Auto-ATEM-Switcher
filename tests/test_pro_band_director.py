@@ -287,7 +287,11 @@ def test_ui_widgets_smoke_headless() -> None:
     )
 
     win = OBSDirectorWindow()
-    assert win.vu_meter is not None
+    assert not hasattr(win, "vu_meter")  # Pure-vision cockpit: audio UI removed cleanly
+    assert win.tabs.count() == 3
+    assert win.worker.audio_ingestor is None
+    assert win.chk_vmix_master_clk.isChecked() is True
+    assert win.switcher_hub.vmix.use_cam1_master_clock is True
     assert win.tbar is not None
     assert win.popout_win is not None
     assert len(win.pgm_bus_btns) == 4

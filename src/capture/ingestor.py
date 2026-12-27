@@ -464,18 +464,21 @@ class MultiCamIngestor:
 
         target_idx = (raw_target % total_f) if total_f > 0 else raw_target
 
-        # Reuse cached frame if target_idx hasn't advanced yet (prevents 20/24fps fast-forward!)
-        if target_idx == cur_idx and cid in self._slot_file_cached:
+        # Reuse cached frame if target_idx hasn't advanced yet OR we ran slightly ahead (< ~100ms)
+        # of the latest 4Hz vMix XML poll (time-normalized PLL phase-hold avoids costly H.264 seek jitter!)
+        delta = target_idx - cur_idx
+        hold_tol_frames = max(2, int(round(native_fps * 0.10)))
+        if -hold_tol_frames <= delta <= 0 and cid in self._slot_file_cached:
             return self._slot_file_cached[cid]
 
-        delta = target_idx - cur_idx
-        if 1 <= delta <= 5:
+        grab_max_frames = max(4, int(round(native_fps * 0.20)))
+        if 1 <= delta <= grab_max_frames:
             # Smoothly grab intermediate frames (prevents 60fps slow-motion without costly keyframe seek!)
             for _ in range(delta - 1):
                 cap.grab()
             ok, frame = cap.read()
         else:
-            # Large jump / loop wrap / initial vMix sync alignment -> seek directly
+            # Real timeline scrub / large jump (> 200ms) / loop wrap -> seek directly
             cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
             ok, frame = cap.read()
 

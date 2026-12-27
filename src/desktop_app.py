@@ -1,20 +1,22 @@
 """
 Pro Band Concert Broadcast Cockpit (`src/desktop_app.py`).
 
-ATEM Software Control + vMix Hybrid Zero-Scroll Native PyQt5 Studio UI:
+ATEM Software Control + vMix Hybrid Zero-Scroll Native PyQt5 Studio UI (Pure-Vision Director):
   - Multithreaded Worker Engine (`DirectorWorkerThread`): zero GUI freezing during capture,
-    YuNet ONNX inference, Real-Time Audio DSP, or ATEM/vMix/OBS network I/O.
+    YuNet ONNX face/subject inference, optical flow motion energy, or ATEM/vMix/OBS network I/O.
+  - Pure-Vision Architecture: broadcast audio is handled directly by vMix or ATEM -> vMix
+    with zero latency / zero lip-sync drift.
   - High-Visibility Broadcast Cockpit:
       1. Top Master Status & Telemetry Bar (ON AIR/STANDBY, Dry-Run Rehearsal Mode, Switcher
-         LED, Live BPM + Beat Pulse LED, Song Section Badge, Latency ms).
+         LED, Latency ms, Clean 16:9 Pop-Out Window).
       2. Dual Broadcast Monitors (PREVIEW Green Tally + PROGRAM Red Tally Clean Feed with
          optional AI HUD toggle) + ATEM Center Transition Column (Interactive Vertical T-Bar,
-         CUT / AUTO, MIX/DIP/WIPE/DVE, PiP / DSK / FTB) + Broadcast Stereo Master VU Meter.
+         CUT / AUTO, MIX/DIP/WIPE/DVE, PiP / DSK / FTB).
       3. 4-Channel vMix/ATEM Multiview Camera Grid with Role Profiles (`WIDE`, `VOCAL`,
-         `INSTRUMENT`, `DRUM`, `ROAMING`), 3-Metric Mini Bars (Framing/Motion/Audio),
+         `INSTRUMENT`, `DRUM`, `ROAMING`), 3-Metric Mini Bars (Framing/Motion/Sharpness),
          one-click Pin/Lock (`📌`) & Exclude/Mute (`🚫`), and click-to-Preview / dblclick-to-CUT.
       4. Bottom ATEM M/E Bus Deck (Red Program Row + Green Preview Row + Keyboard Shortcuts)
-         paired with a Zero-Scroll 4-Tab Studio Control Dock (`연출/장르`, `오디오/채널매핑`,
+         paired with a Zero-Scroll 3-Tab Studio Control Dock (`연출/장르`,
          `스위처 ATEM·vMix·OBS`, `로그/벤치마크`).
 """
 
@@ -49,8 +51,6 @@ from PyQt5.QtWidgets import (
     QShortcut,
     QSizePolicy,
     QSlider,
-    QSpinBox,
-    QStackedWidget,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
@@ -60,13 +60,6 @@ from PyQt5.QtWidgets import (
 from scripts.download_real_concert_cams import prepare_real_concert_4cam_mp4s
 from scripts.generate_synthetic_scene import FPS, generate_synthetic_dataset
 from src.atem.controller import ATEMController
-from src.capture.audio_ingestor import (
-    AudioDeviceInfo,
-    AudioIngestor,
-    AudioOutputDeviceInfo,
-    discover_audio_input_devices,
-    discover_audio_output_devices,
-)
 from src.capture.device_manager import VideoHardwareDevice, WindowsDeviceManager
 from src.capture.ingestor import (
     REAL_CONCERT_DEFAULT_FILES,
@@ -74,7 +67,7 @@ from src.capture.ingestor import (
     parse_vmix_preset_video_paths,
 )
 from src.core.worker_engine import DirectorWorkerThread, FramePacket
-from src.engine.state_machine import BroadcastStateMachine, GENRE_PRESETS
+from src.engine.state_machine import BroadcastStateMachine, RuleEngineConfig
 from src.pipeline.audio_analyzer import AudioAnalyzer
 from src.pipeline.vision_scorer import (
     CAMERA_ROLE_LABELS_KR,
@@ -85,7 +78,6 @@ from src.pipeline.vision_scorer import (
 )
 from src.server.app import run_full_scene_benchmark
 from src.switcher.adapters import UnifiedSwitcherHub
-from src.ui.audio_meter import StereoVUMeterWidget
 from src.ui.dialogs import (
     ATEMVerificationDialog,
     ConnectionGuideDialog,
@@ -500,10 +492,8 @@ class OBSDirectorWindow(QMainWindow):
                 except Exception:
                     self.has_bundled_real_mp4s = False
 
-        # Core Hardware Discovery & Engine Components
-        self.discovered_devices: List[VideoHardwareDevice] = WindowsDeviceManager.discover_all_video_devices(max_probe=4)
-        self.discovered_audio_devices: List[AudioDeviceInfo] = discover_audio_input_devices()
-        self.discovered_audio_outputs: List[AudioOutputDeviceInfo] = discover_audio_output_devices()
+        # Core Hardware Discovery & Engine Components (Pure-Vision Mode)
+        self.discovered_devices: List[VideoHardwareDevice] = WindowsDeviceManager.discover_all_video_devices(max_probe=8)
         self.active_channels: List[int] = [1, 2, 3, 4]
 
         initial_mode = "real_concert_mp4" if self.has_bundled_real_mp4s else "black_standby"
@@ -513,20 +503,22 @@ class OBSDirectorWindow(QMainWindow):
             active_channels=self.active_channels,
             allow_synthetic_fallback=(not self.is_frozen),
         )
-        self.audio_ingestor = AudioIngestor(sample_rate=48000)
         self.scorer = VisionScorer(camera_roles=dict(DEFAULT_CAMERA_ROLES))
         self.audio = AudioAnalyzer()
-        self.state_machine = BroadcastStateMachine()
+        self.state_machine = BroadcastStateMachine(
+            config=RuleEngineConfig(beat_sync_enabled=False, energy_adaptive_tempo=False)
+        )
         self.atem = ATEMController()
         self.switcher_hub = UnifiedSwitcherHub(atem=self.atem)
+        self.switcher_hub.vmix.use_cam1_master_clock = True
 
         # Clean 16:9 Program Pop-out Window for vMix / OBS Window Capture
         self.popout_win = CleanProgramPopoutWindow(self)
 
-        # Multithreaded Pipeline Worker
+        # Multithreaded Pipeline Worker (Pure-Vision: audio_ingestor=None)
         self.worker = DirectorWorkerThread(
             ingestor=self.ingestor,
-            audio_ingestor=self.audio_ingestor,
+            audio_ingestor=None,
             scorer=self.scorer,
             audio_analyzer=self.audio,
             state_machine=self.state_machine,
@@ -553,15 +545,8 @@ class OBSDirectorWindow(QMainWindow):
         self._render_standby_screens()
         self._refresh_pip_button_badge()
 
-        # Auto-load real concert audio track only when dev MP4 samples are present; frozen .exe starts clean/silent
-        if self.has_bundled_real_mp4s:
-            self._auto_load_mp4_audio_for_current_mode()
-        else:
-            self.lbl_audio_status.setText("⬛ 대기 중 — 라이브 오디오 입력(HDMI/ASIO) 또는 MP4 파일 연결 시 실시간 분석")
-
     def closeEvent(self, event) -> None:  # type: ignore
         self.worker.stop_worker()
-        self.audio_ingestor.close()
         self.ingestor.close()
         if self.popout_win.isVisible():
             self.popout_win.close()
@@ -615,24 +600,7 @@ class OBSDirectorWindow(QMainWindow):
         )
         th.addWidget(self.lbl_switcher_pill)
 
-        # Live BPM + Beat Pulse LED + Song Section Pill
-        self.lbl_bpm_pill = QLabel("🥁 -- BPM")
-        self.lbl_bpm_pill.setFixedWidth(98)
-        self.lbl_bpm_pill.setAlignment(Qt.AlignCenter)
-        self.lbl_bpm_pill.setStyleSheet(
-            "background-color: #141821; border: 1px solid #334155; border-radius: 4px; padding: 3px 6px; color: #cbd5e1; font-weight: bold;"
-        )
-        th.addWidget(self.lbl_bpm_pill)
-
-        self.lbl_section_pill = QLabel("SECTION: STANDBY")
-        self.lbl_section_pill.setFixedWidth(130)
-        self.lbl_section_pill.setAlignment(Qt.AlignCenter)
-        self.lbl_section_pill.setStyleSheet(
-            "background-color: #1e2433; border: 1px solid #475569; border-radius: 4px; padding: 3px 6px; color: #94a3b8; font-weight: bold;"
-        )
-        th.addWidget(self.lbl_section_pill)
-
-        self.lbl_master_status = QLabel("⏸ 대기 모드(OFF) — [▶ ON AIR 시작]을 누르면 멀티스레드 영상·오디오 분석이 가동됩니다.")
+        self.lbl_master_status = QLabel("⏸ 대기 모드(OFF) — [▶ ON AIR 시작]을 누르면 멀티스레드 순수 비전 AI 스위칭이 가동됩니다.")
         self.lbl_master_status.setStyleSheet("color: #cbd5e1; font-size: 11.5px;")
         self.lbl_master_status.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         th.addWidget(self.lbl_master_status, stretch=1)
@@ -655,7 +623,7 @@ class OBSDirectorWindow(QMainWindow):
         btn_verify.clicked.connect(self._open_verification_wizard)
         th.addWidget(btn_verify)
 
-        btn_guide = QPushButton("❓ 연결·오디오 안내")
+        btn_guide = QPushButton("❓ 연결 안내")
         btn_guide.setFixedHeight(28)
         btn_guide.setStyleSheet("background-color: #1d4ed8; border-color: #3b82f6; color: white;")
         btn_guide.clicked.connect(lambda: ConnectionGuideDialog(self).exec_())
@@ -843,10 +811,6 @@ class OBSDirectorWindow(QMainWindow):
         pgm_info.addWidget(self.btn_pgm_hud)
         pgm_v.addLayout(pgm_info)
 
-        # Broadcast Stereo Master VU Meter directly under Preview Monitor so Program keeps full exact 16:9 height
-        self.vu_meter = StereoVUMeterWidget()
-        pvw_v.addWidget(self.vu_meter)
-
         studio_row.addWidget(pgm_box, stretch=4)
         root.addLayout(studio_row)
 
@@ -898,11 +862,11 @@ class OBSDirectorWindow(QMainWindow):
             img_lbl.double_clicked.connect(lambda c: self._manual_cut(c, force_style="CUT"))
             cvb.addWidget(img_lbl, alignment=Qt.AlignCenter)
 
-            # Compact 3-Metric Mini Bar Strip (Framing / Motion / Audio)
+            # Compact 3-Metric Mini Bar Strip (Framing / Motion / Sharpness)
             bars_h = QHBoxLayout()
             bars_h.setSpacing(4)
             mb_list = []
-            for lbl_txt, col in (("구도", "#4ade80"), ("모션", "#38bdf8"), ("음향", "#fb923c")):
+            for lbl_txt, col in (("구도", "#4ade80"), ("모션", "#38bdf8"), ("선명", "#a78bfa")):
                 pb = QProgressBar()
                 pb.setRange(0, 100)
                 pb.setValue(0)
@@ -1037,7 +1001,7 @@ class OBSDirectorWindow(QMainWindow):
 
         bottom_row.addWidget(me_box)
 
-        # Right: Zero-Scroll 4-Tab Studio Control Dock
+        # Right: Zero-Scroll 3-Tab Studio Control Dock (Pure-Vision)
         self.tabs = QTabWidget()
         self.tabs.setFixedHeight(178)
 
@@ -1050,8 +1014,8 @@ class OBSDirectorWindow(QMainWindow):
         genre_row = QHBoxLayout()
         genre_row.setSpacing(6)
         btn_g_ballad = QPushButton("🎹 발라드/어쿠스틱 (3.8~9.5s MIX)")
-        btn_g_rock = QPushButton("🎸 록/밴드 라이브 (2.4~7.0s 정박)")
-        btn_g_fest = QPushButton("⚡ 페스티벌/EDM (1.6~4.6s CUT)")
+        btn_g_rock = QPushButton("🎸 록/밴드 라이브 (2.4~7.0s 표준)")
+        btn_g_fest = QPushButton("⚡ 페스티벌/빠른 전환 (1.6~4.6s CUT)")
         btn_g_ballad.clicked.connect(lambda: self._apply_genre_preset("BALLAD"))
         btn_g_rock.clicked.connect(lambda: self._apply_genre_preset("ROCK_BAND"))
         btn_g_fest.clicked.connect(lambda: self._apply_genre_preset("FESTIVAL"))
@@ -1083,15 +1047,9 @@ class OBSDirectorWindow(QMainWindow):
         td_v.addLayout(sliders_grid)
 
         opt_row = QHBoxLayout()
-        self.chk_beat_sync = QCheckBox("🥁 비트 정박·선행 예측 동기화")
-        self.chk_beat_sync.setChecked(True)
-        self.chk_beat_sync.stateChanged.connect(self._on_director_flags_changed)
-        opt_row.addWidget(self.chk_beat_sync)
-
-        self.chk_energy_tempo = QCheckBox("🔥 곡 에너지 연동 템포 (발라드 느리게 / 코러스 빠르게)")
-        self.chk_energy_tempo.setChecked(True)
-        self.chk_energy_tempo.stateChanged.connect(self._on_director_flags_changed)
-        opt_row.addWidget(self.chk_energy_tempo)
+        lbl_pv_info = QLabel("🎯 순수 비전 AI 분석 (구도·모션·블러/패닝 회피)  |  🎙️ 방송 오디오는 vMix · ATEM에서 직접 관리")
+        lbl_pv_info.setStyleSheet("color: #94a3b8; font-size: 10.5px;")
+        opt_row.addWidget(lbl_pv_info)
 
         opt_row.addStretch()
         btn_sync_zero = QPushButton("🔄 4영상 싱크 정렬")
@@ -1109,153 +1067,7 @@ class OBSDirectorWindow(QMainWindow):
         td_v.addLayout(opt_row)
         self.tabs.addTab(tab_dir, "🎛️ 연출 · 장르 템포")
 
-        # ---- TAB 2: 직관적 3모드 오디오 선택 (각 영상 따라가기 / 한 영상 고정 / 마이크 지정) ----
-        tab_aud = QWidget()
-        ta_v = QVBoxLayout(tab_aud)
-        ta_v.setContentsMargins(8, 6, 8, 5)
-        ta_v.setSpacing(5)
-
-        # Row 1: 3 Intuitive Audio Mode Buttons
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(5)
-        self.btn_aud_mode_follow = QPushButton("🎬 각 영상 오디오 따라가기")
-        self.btn_aud_mode_lock = QPushButton("🔒 한 영상 오디오 고정")
-        self.btn_aud_mode_mic = QPushButton("🎙️ 마이크 / 장치 지정")
-        for b in (self.btn_aud_mode_follow, self.btn_aud_mode_lock, self.btn_aud_mode_mic):
-            b.setCheckable(True)
-            b.setFixedHeight(28)
-            b.setStyleSheet(
-                """
-                QPushButton { background-color: #202532; border: 1px solid #394256; color: #cbd5e1; }
-                QPushButton:checked { background-color: #0284c7; border: 1px solid #38bdf8; color: #ffffff; }
-                """
-            )
-        self.btn_aud_mode_lock.setChecked(True)  # Default: single-video master lock (safe for bands)
-        self.btn_aud_mode_follow.clicked.connect(lambda: self._on_audio_routing_mode_clicked("per_video_follow"))
-        self.btn_aud_mode_lock.clicked.connect(lambda: self._on_audio_routing_mode_clicked("single_video_lock"))
-        self.btn_aud_mode_mic.clicked.connect(lambda: self._on_audio_routing_mode_clicked("live_mic"))
-        mode_row.addWidget(self.btn_aud_mode_follow, stretch=1)
-        mode_row.addWidget(self.btn_aud_mode_lock, stretch=1)
-        mode_row.addWidget(self.btn_aud_mode_mic, stretch=1)
-        ta_v.addLayout(mode_row)
-
-        # Row 2: Mode-Specific Clean Controls (`QStackedWidget`)
-        self.aud_mode_stack = QStackedWidget()
-        self.aud_mode_stack.setFixedHeight(44)
-
-        # Page 0: Per-Video Follow Mode
-        pg_follow = QWidget()
-        pf_h = QHBoxLayout(pg_follow)
-        pf_h.setContentsMargins(4, 2, 4, 2)
-        pf_h.setSpacing(6)
-        self.lbl_follow_tracks = QLabel("🎬 송출 중인 카메라의 영상 오디오 자동 전환 (15ms 페이드) | C1🔇 C2🔇 C3🔇 C4🔇")
-        self.lbl_follow_tracks.setStyleSheet("color: #93c5fd; font-size: 11px;")
-        pf_h.addWidget(self.lbl_follow_tracks, stretch=1)
-        btn_demo_1 = QPushButton("🎸 내장 테스트음")
-        btn_demo_1.setToolTip("영상에 오디오가 없을 때 내장 124 BPM 밴드 리허설 트랙으로 DSP/VU를 테스트합니다")
-        btn_demo_1.clicked.connect(self._load_demo_band_audio)
-        pf_h.addWidget(btn_demo_1)
-        self.aud_mode_stack.addWidget(pg_follow)
-
-        # Page 1: Single Video Audio Master Lock Mode
-        pg_lock = QWidget()
-        pl_h = QHBoxLayout(pg_lock)
-        pl_h.setContentsMargins(4, 2, 4, 2)
-        pl_h.setSpacing(5)
-        pl_h.addWidget(QLabel("🔒 오디오 고정 영상:"))
-        self.aud_lock_cam_btns: Dict[int, QPushButton] = {}
-        for cid in range(1, 5):
-            bc = QPushButton(f"CAM {cid}")
-            bc.setCheckable(True)
-            bc.setFixedWidth(64)
-            bc.setFixedHeight(26)
-            bc.setChecked(cid == 1)
-            bc.clicked.connect(lambda _, c=cid: self._on_locked_audio_cam_clicked(c))
-            self.aud_lock_cam_btns[cid] = bc
-            pl_h.addWidget(bc)
-        self.lbl_lock_audio_info = QLabel("CAM 1 오디오 고정 (화면이 바뀌어도 소리 유지)")
-        self.lbl_lock_audio_info.setStyleSheet("color: #4ade80; font-size: 11px;")
-        pl_h.addWidget(self.lbl_lock_audio_info, stretch=1)
-        btn_demo_2 = QPushButton("🎸 내장 테스트음")
-        btn_demo_2.clicked.connect(self._load_demo_band_audio)
-        pl_h.addWidget(btn_demo_2)
-        self.aud_mode_stack.addWidget(pg_lock)
-
-        # Page 2: Live Microphone / ATEM / HDMI / ASIO Device Mode
-        pg_mic = QWidget()
-        pm_h = QHBoxLayout(pg_mic)
-        pm_h.setContentsMargins(4, 2, 4, 2)
-        pm_h.setSpacing(5)
-        pm_h.addWidget(QLabel("🎙️ 장치:"))
-        self.cmb_audio_src = QComboBox()
-        self._populate_audio_source_combo()
-        self.cmb_audio_src.currentIndexChanged.connect(self._on_audio_source_changed)
-        pm_h.addWidget(self.cmb_audio_src, stretch=2)
-
-        btn_ref_mic = QPushButton("🔄")
-        btn_ref_mic.setFixedWidth(28)
-        btn_ref_mic.setToolTip("연결된 마이크 / 오디오 인터페이스 목록 새로고침")
-        btn_ref_mic.clicked.connect(self._refresh_audio_devices)
-        pm_h.addWidget(btn_ref_mic)
-
-        # Compact inline FOH ASIO channel map (optional for 4ch+ mixers)
-        self.spn_ch_drum = QSpinBox()
-        self.spn_ch_drum.setRange(0, 16)
-        self.spn_ch_drum.setValue(1)
-        self.spn_ch_vocal = QSpinBox()
-        self.spn_ch_vocal.setRange(0, 16)
-        self.spn_ch_vocal.setValue(3)
-        self.spn_ch_guitar = QSpinBox()
-        self.spn_ch_guitar.setRange(0, 16)
-        self.spn_ch_guitar.setValue(4)
-        for txt, spn in (("드럼", self.spn_ch_drum), ("보컬", self.spn_ch_vocal), ("기타", self.spn_ch_guitar)):
-            pm_h.addWidget(QLabel(txt))
-            spn.setFixedWidth(42)
-            pm_h.addWidget(spn)
-        btn_apply_asio = QPushButton("매핑")
-        btn_apply_asio.setFixedWidth(44)
-        btn_apply_asio.setToolTip("4채널 이상 ASIO/FOH 믹서에서 드럼·보컬·기타 채널 번호 적용")
-        btn_apply_asio.clicked.connect(self._on_apply_asio_channel_map)
-        pm_h.addWidget(btn_apply_asio)
-        self.aud_mode_stack.addWidget(pg_mic)
-
-        self.aud_mode_stack.setCurrentIndex(1)  # Start on Single Video Master Lock page
-        ta_v.addWidget(self.aud_mode_stack)
-
-        # Row 3: Shared Output (vMix / Speakers) + Sync Offset + ATEM AFV
-        out_row = QHBoxLayout()
-        out_row.setSpacing(6)
-        out_row.addWidget(QLabel("🔊 출력(vMix/스피커):"))
-        self.cmb_audio_out = QComboBox()
-        self._populate_audio_output_combo()
-        self.cmb_audio_out.currentIndexChanged.connect(self._on_audio_output_changed)
-        out_row.addWidget(self.cmb_audio_out, stretch=1)
-
-        self.lbl_audio_offset = QLabel("싱크 0ms")
-        self.lbl_audio_offset.setFixedWidth(68)
-        self.lbl_audio_offset.setStyleSheet("color: #38bdf8; font-size: 10.5px;")
-        out_row.addWidget(self.lbl_audio_offset)
-
-        self.slider_audio_offset = QSlider(Qt.Horizontal)
-        self.slider_audio_offset.setRange(-200, 200)
-        self.slider_audio_offset.setValue(0)
-        self.slider_audio_offset.setFixedWidth(115)
-        self.slider_audio_offset.valueChanged.connect(self._on_audio_offset_changed)
-        out_row.addWidget(self.slider_audio_offset)
-
-        self.btn_atem_afv = QPushButton("ATEM AFV [OFF]")
-        self.btn_atem_afv.setCheckable(True)
-        self.btn_atem_afv.setToolTip("밴드 공연에서는 카메라 전환 시 음색이 튀지 않도록 AFV OFF(FOH 마스터 고정) 권장")
-        self.btn_atem_afv.clicked.connect(self._on_toggle_atem_afv)
-        out_row.addWidget(self.btn_atem_afv)
-        ta_v.addLayout(out_row)
-
-        self.lbl_audio_status = QLabel("ℹ️ 3가지 모드 중 선택: [각 영상 따라가기] / [한 영상 고정] / [마이크 지정]")
-        self.lbl_audio_status.setStyleSheet("color: #94a3b8; font-size: 10.5px;")
-        ta_v.addWidget(self.lbl_audio_status)
-        self.tabs.addTab(tab_aud, "🎙️ 오디오 (3모드)")
-
-        # ---- TAB 3: 스위처 플랫폼 (ATEM / vMix / OBS) + vMix 4소스 원클릭 가져오기 ----
+        # ---- TAB 2: 스위처 플랫폼 (ATEM / vMix / OBS) + vMix 4소스 원클릭 가져오기 ----
         tab_sw = QWidget()
         ts_g = QGridLayout(tab_sw)
         ts_g.setContentsMargins(8, 6, 8, 5)
@@ -1293,9 +1105,9 @@ class OBSDirectorWindow(QMainWindow):
         ts_g.addWidget(QLabel("vMix:"), 1, 3)
         self.txt_vmix = QLineEdit("127.0.0.1:8088")
         ts_g.addWidget(self.txt_vmix, 1, 4)
-        btn_vmix_conn = QPushButton("vMix 연결")
-        btn_vmix_conn.clicked.connect(self._connect_vmix)
-        ts_g.addWidget(btn_vmix_conn, 1, 5)
+        self.btn_vmix_conn = QPushButton("vMix 연결")
+        self.btn_vmix_conn.clicked.connect(self._connect_vmix)
+        ts_g.addWidget(self.btn_vmix_conn, 1, 5)
 
         ts_g.addWidget(QLabel("OBS:"), 2, 0)
         self.txt_obs = QLineEdit("127.0.0.1:4455")
@@ -1304,15 +1116,24 @@ class OBSDirectorWindow(QMainWindow):
         self.txt_obs_pw.setPlaceholderText("OBS 암호")
         self.txt_obs_pw.setEchoMode(QLineEdit.Password)
         ts_g.addWidget(self.txt_obs_pw, 2, 2)
-        btn_obs_conn = QPushButton("OBS 연결")
-        btn_obs_conn.clicked.connect(self._connect_obs)
-        ts_g.addWidget(btn_obs_conn, 2, 3)
+        self.btn_obs_conn = QPushButton("OBS 연결")
+        self.btn_obs_conn.clicked.connect(self._connect_obs)
+        ts_g.addWidget(self.btn_obs_conn, 2, 3)
 
-        # Live ATEM HDMI Multiview Capture Device Selector (fixes #0 hardcoded bug!)
+        # Live ATEM HDMI Multiview Capture Device Selector + Hot-Plug Refresh Button
+        cap_row = QHBoxLayout()
+        cap_row.setContentsMargins(0, 0, 0, 0)
+        cap_row.setSpacing(3)
         self.cmb_atem_capture = QComboBox()
         self._populate_atem_capture_combo()
         self.cmb_atem_capture.setToolTip("ATEM HDMI OUT(10분할 멀티뷰)에 연결된 USB 캡처보드를 선택하세요")
-        ts_g.addWidget(self.cmb_atem_capture, 2, 4)
+        cap_row.addWidget(self.cmb_atem_capture, stretch=1)
+        btn_refresh_devs = QPushButton("🔄")
+        btn_refresh_devs.setFixedWidth(28)
+        btn_refresh_devs.setToolTip("연결된 HDMI 캡처보드 / 카메라 장치 목록을 다시 스캔합니다")
+        btn_refresh_devs.clicked.connect(self._refresh_video_devices)
+        cap_row.addWidget(btn_refresh_devs)
+        ts_g.addLayout(cap_row, 2, 4)
 
         btn_atem_live_mv = QPushButton("🖥️ ATEM 캡처 적용")
         btn_atem_live_mv.setStyleSheet("background-color: #1e40af; border-color: #60a5fa; color: white;")
@@ -1330,6 +1151,14 @@ class OBSDirectorWindow(QMainWindow):
             cmb_vm.currentIndexChanged.connect(lambda _, c=cid: self._on_vmix_input_map_changed(c))
             self.vmix_map_combos[cid] = cmb_vm
             vm_map_row.addWidget(cmb_vm, stretch=1)
+
+        self.chk_vmix_master_clk = QCheckBox("🔗 1번시계통합")
+        self.chk_vmix_master_clk.setChecked(True)
+        self.chk_vmix_master_clk.setToolTip(
+            "켜두면 vMix에서 1번 영상의 재생 시점을 드래그할 때 4개 카메라 모두 1번 시계에 맞춰 동시 이동합니다"
+        )
+        self.chk_vmix_master_clk.stateChanged.connect(self._on_toggle_vmix_master_clock)
+        vm_map_row.addWidget(self.chk_vmix_master_clk)
 
         btn_vm_play = QPushButton("▶ 4재생")
         btn_vm_play.setFixedWidth(56)
@@ -1375,9 +1204,9 @@ class OBSDirectorWindow(QMainWindow):
         self.txt_friendly_log.setReadOnly(True)
         set_text_at_top(
             self.txt_friendly_log,
-            "⏸ [대기 모드] ATEM · OBS · vMix 프로 밴드공연 AI 방송 디렉터가 준비되었습니다.\n"
-            "• 상단의 [▶ ON AIR 시작]을 누르면 별도 워커 스레드에서 영상·실시간 오디오 DSP 분석이 시작됩니다.\n"
-            "• 각 카메라의 역할(WIDE / VOCAL / INSTRUMENT / DRUM / ROAMING)을 지정하고 단축키(1~4, Space, Enter)로 즉시 개입할 수 있습니다.",
+            "⏸ [대기 모드] ATEM · OBS · vMix 순수 비전 AI 방송 디렉터가 준비되었습니다.\n"
+            "• 상단의 [▶ ON AIR 시작]을 누르면 별도 워커 스레드에서 초저지연 비전 분석 및 자동 스위칭이 시작됩니다.\n"
+            "• 방송 오디오는 vMix 또는 ATEM → vMix에서 직접 관리하고, 이 앱은 영상 스위칭과 싱크에만 집중합니다.",
         )
         tl_v.addWidget(self.txt_friendly_log)
         self.tabs.addTab(tab_log, "📊 방송 로그 · 벤치마크")
@@ -1437,10 +1266,7 @@ class OBSDirectorWindow(QMainWindow):
                     pb.setValue(0)
 
         self.popout_win.set_black_frame()
-        self.vu_meter.set_standby()
         self.tbar.set_visual_position(0.0)
-        self.lbl_bpm_pill.setText("🥁 -- BPM")
-        self.lbl_section_pill.setText("SECTION: STANDBY")
         self.bar_hold.setValue(0)
         self.lbl_hold_friendly.setText("⏱️ 유지 타이머 (대기)")
         self._update_me_bus_buttons(self.state_machine.program_cam, self.state_machine.preview_cam)
@@ -1458,16 +1284,16 @@ class OBSDirectorWindow(QMainWindow):
         self.system_running = self.btn_power.isChecked()
         if self.system_running:
             self.btn_power.setText("⏹ ON AIR 정지")
-            self.lbl_master_status.setText("🟢 [멀티스레드 가동 중] 영상·오디오 실시간 분석 및 자동 연출 작동")
+            self.lbl_master_status.setText("🟢 [멀티스레드 가동 중] 순수 비전 실시간 분석 및 자동 스위칭 작동")
             self.lbl_master_status.setStyleSheet("color: #4ade80; font-weight: bold;")
             self.worker.active_channels = list(self.active_channels)
             if not self.worker.isRunning():
                 self.worker.start()
-            self._append_log("▶ [ON AIR] 멀티스레드 방송 엔진 가동 — 영상 & 실시간 오디오 DSP를 시작했습니다.")
+            self._append_log("▶ [ON AIR] 멀티스레드 방송 엔진 가동 — 순수 비전 실시간 스위칭을 시작했습니다.")
         else:
             self.worker.stop_worker()
             self.btn_power.setText("▶ ON AIR 시작")
-            self.lbl_master_status.setText("⏸ 대기 모드(OFF) — 모든 영상/오디오 분석이 안전하게 정지되었습니다.")
+            self.lbl_master_status.setText("⏸ 대기 모드(OFF) — 모든 영상 분석이 안전하게 정지되었습니다.")
             self.lbl_master_status.setStyleSheet("color: #cbd5e1;")
             self._render_standby_screens()
             self._append_log("⏹ [STANDBY] 시스템을 대기 모드로 전환했습니다.")
@@ -1499,7 +1325,7 @@ class OBSDirectorWindow(QMainWindow):
         ATEMVerificationDialog(self.ingestor, self.active_channels, self).exec_()
 
     # =========================================================================
-    # Audio Source & Channel Mapping Controls
+    # Clean 16:9 Pop-Out Window
     # =========================================================================
 
     def _on_toggle_clean_popout(self) -> None:
@@ -1510,176 +1336,14 @@ class OBSDirectorWindow(QMainWindow):
         else:
             self.popout_win.hide()
 
-    def _populate_audio_output_combo(self) -> None:
-        self.cmb_audio_out.blockSignals(True)
-        self.cmb_audio_out.clear()
-        self.cmb_audio_out.addItem("🔇 모니터 출력 끔 (vMix는 ATEM/FOH 오디오 직접 수신 권장)", None)
-        for od in self.discovered_audio_outputs:
-            tag = "🔄 [가상케이블·vMix추천]" if od.is_virtual_cable else "🔊"
-            self.cmb_audio_out.addItem(f"{tag} [{od.hostapi}] {od.name}", (od.index, od.name))
-        self.cmb_audio_out.blockSignals(False)
-
-    def _on_audio_output_changed(self) -> None:
-        data = self.cmb_audio_out.currentData()
-
-        def _apply() -> None:
-            if data is None:
-                self.audio_ingestor.stop_monitor_output()
-            else:
-                ok = self.audio_ingestor.start_monitor_output(int(data[0]), str(data[1]))
-                if not ok:
-                    self.worker.log_event.emit(f"⚠️ {self.audio_ingestor.last_error}")
-
-        self.worker.post_command(_apply)
-        self._append_log(f"🔊 오디오 모니터 출력 변경: {self.cmb_audio_out.currentText()}")
-
-    def _populate_audio_source_combo(self) -> None:
-        """Populates live Windows Microphone / ATEM / HDMI Capture / ASIO audio input devices."""
-        self.cmb_audio_src.blockSignals(True)
-        self.cmb_audio_src.clear()
-        self.cmb_audio_src.addItem("🎙️ 라이브 마이크 / 오디오 장치를 선택하세요...", ("none", None))
-        for ad in self.discovered_audio_devices:
-            self.cmb_audio_src.addItem(
-                f"🎙️ [{ad.hostapi}] {ad.name} ({ad.max_input_channels}ch) — {ad.role_hint_kr[:22]}",
-                ("live_device", ad.index, ad.max_input_channels, ad.name),
-            )
-        self.cmb_audio_src.blockSignals(False)
-
-    def _refresh_audio_devices(self) -> None:
-        self.discovered_audio_devices = discover_audio_input_devices()
-        self.discovered_audio_outputs = discover_audio_output_devices()
-        self._populate_audio_source_combo()
-        self._populate_audio_output_combo()
-        self._append_log(
-            f"🔄 오디오 장치 새로고침: 입력 {len(self.discovered_audio_devices)}개 / 출력 {len(self.discovered_audio_outputs)}개"
-        )
-
-    def _refresh_slot_audio_badges(self) -> None:
-        st = self.audio_ingestor.get_slot_audio_status()
-        tags = "  ".join(f"C{c}{'✅' if st.get(c) else '🔇'}" for c in range(1, 5))
-        self.lbl_follow_tracks.setText(f"🎬 송출(Program) 카메라 영상 오디오 자동 전환 (15ms 페이드) | {tags}")
-        lc = self.audio_ingestor.locked_audio_cam
-        lbl = self.audio_ingestor.get_slot_audio_label(lc) if st.get(lc) else (self.audio_ingestor.source_label if self.audio_ingestor.mode == "mp4_file" else "오디오 없음")
-        self.lbl_lock_audio_info.setText(f"CAM {lc} 고정 ({lbl[:30]})")
-
-    def _on_audio_routing_mode_clicked(self, routing_mode: str) -> None:
-        self.btn_aud_mode_follow.setChecked(routing_mode == "per_video_follow")
-        self.btn_aud_mode_lock.setChecked(routing_mode == "single_video_lock")
-        self.btn_aud_mode_mic.setChecked(routing_mode == "live_mic")
-
-        page_idx = {"per_video_follow": 0, "single_video_lock": 1, "live_mic": 2}.get(routing_mode, 1)
-        self.aud_mode_stack.setCurrentIndex(page_idx)
-
-        def _apply() -> None:
-            self.audio_ingestor.set_audio_routing_mode(routing_mode)
-            if routing_mode == "live_mic":
-                data = self.cmb_audio_src.currentData()
-                if data and data[0] == "live_device":
-                    self.audio_ingestor.start_live_device(int(data[1]), int(data[2]), str(data[3]))
-            self.audio.reset()
-            QTimer.singleShot(0, self._refresh_slot_audio_badges)
-
-        self.worker.post_command(_apply)
-        mode_names = {
-            "per_video_follow": "🎬 [각 영상 오디오 따라가기] 송출 카메라 전환 시 해당 영상 오디오로 자동 전환",
-            "single_video_lock": f"🔒 [한 영상 오디오 고정] CAM {self.audio_ingestor.locked_audio_cam} 오디오 고정 유지",
-            "live_mic": "🎙️ [외부 마이크 / 오디오 장치 지정] 아래 목록에서 입력 장치를 선택하세요",
-        }
-        self.lbl_audio_status.setText(mode_names.get(routing_mode, ""))
-        self._append_log(mode_names.get(routing_mode, f"오디오 모드: {routing_mode}"))
-
-    def _on_locked_audio_cam_clicked(self, cid: int) -> None:
-        for c, b in self.aud_lock_cam_btns.items():
-            b.blockSignals(True)
-            b.setChecked(c == cid)
-            b.blockSignals(False)
-
-        def _apply() -> None:
-            self.audio_ingestor.set_locked_audio_cam(cid)
-            self.audio_ingestor.set_audio_routing_mode("single_video_lock")
-            QTimer.singleShot(0, self._refresh_slot_audio_badges)
-
-        self.worker.post_command(_apply)
-        self._append_log(f"🔒 오디오 고정 영상을 [CAM {cid}](으)로 지정했습니다.")
-
-    def _load_demo_band_audio(self) -> None:
-        def _apply() -> None:
-            self.audio_ingestor.load_demo_band_track(bpm=124.0, duration_sec=60.0)
-            self.audio.reset()
-            QTimer.singleShot(0, lambda: self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}"))
-            QTimer.singleShot(0, self._refresh_slot_audio_badges)
-
-        self.worker.post_command(_apply)
-        self._append_log("🎸 내장 124 BPM 밴드 리허설 트랙을 로드했습니다.")
-
-    def _auto_load_mp4_audio_for_current_mode(self) -> None:
-        loaded_any = False
-        for cid, pstr in REAL_CONCERT_DEFAULT_FILES.items():
-            if Path(pstr).exists() and self.audio_ingestor.load_slot_audio(cid, pstr):
-                loaded_any = True
-        if loaded_any:
-            self._refresh_slot_audio_badges()
-            self.lbl_audio_status.setText("✅ 실제 공연 MP4 오디오 트랙을 자동 로드했습니다.")
-            return
-        src_p = Path("data/real_concert/source_live_concert_60s.mp4")
-        if src_p.exists() and self.audio_ingestor.load_mp4_audio(src_p):
-            self._refresh_slot_audio_badges()
-            self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label}")
-            return
-        self.audio_ingestor.load_demo_band_track(bpm=124.0, duration_sec=60.0)
-        self._refresh_slot_audio_badges()
-        self.lbl_audio_status.setText(f"✅ {self.audio_ingestor.source_label} (MP4 무음 자동 대체)")
-
-    def _on_audio_source_changed(self) -> None:
-        data = self.cmb_audio_src.currentData()
-        if not data or data[0] != "live_device":
-            return
-
-        # Automatically switch UI to Mode 3 (`live_mic`) when user selects a microphone/audio device
-        self.btn_aud_mode_follow.setChecked(False)
-        self.btn_aud_mode_lock.setChecked(False)
-        self.btn_aud_mode_mic.setChecked(True)
-        self.aud_mode_stack.setCurrentIndex(2)
-
-        def _apply() -> None:
-            ok = self.audio_ingestor.start_live_device(
-                device_index=int(data[1]),
-                channels=int(data[2]),
-                device_name=str(data[3]),
-            )
-            msg = f"✅ {self.audio_ingestor.source_label}" if ok else f"⚠️ {self.audio_ingestor.last_error}"
-            QTimer.singleShot(0, lambda m=msg: self.lbl_audio_status.setText(m))
-            self.audio.reset()
-
-        self.worker.post_command(_apply)
-        self._append_log(f"🎙️ 외부 마이크/오디오 장치 연결: {data[3]}")
-
-    def _on_audio_offset_changed(self) -> None:
-        ms = int(self.slider_audio_offset.value())
-        self.lbl_audio_offset.setText(f"싱크 {ms:+d}ms")
-        self.worker.post_command(lambda: self.audio_ingestor.set_sync_offset_ms(float(ms)))
-
-    def _on_apply_asio_channel_map(self) -> None:
-        mapping: Dict[int, int] = {}
-        # Map 1-based user channels to 0-based indices for corresponding role cameras
-        drum_cam = next((c for c, r in self.scorer.camera_roles.items() if r == "DRUM"), 4)
-        vocal_cam = next((c for c, r in self.scorer.camera_roles.items() if r == "VOCAL"), 2)
-        guitar_cam = next((c for c, r in self.scorer.camera_roles.items() if r == "INSTRUMENT"), 3)
-        if self.spn_ch_drum.value() > 0:
-            mapping[self.spn_ch_drum.value() - 1] = drum_cam
-        if self.spn_ch_vocal.value() > 0:
-            mapping[self.spn_ch_vocal.value() - 1] = vocal_cam
-        if self.spn_ch_guitar.value() > 0:
-            mapping[self.spn_ch_guitar.value() - 1] = guitar_cam
-        self.worker.post_command(lambda: self.audio.set_channel_cam_map(mapping))
-        self._append_log(f"🎚️ ASIO 멀티채널 매핑 적용: {mapping}")
-
     # =========================================================================
     # Director Grammar, Roles, Lock/Exclude, T-Bar & Switcher Controls
     # =========================================================================
 
     def _apply_genre_preset(self, key: str) -> None:
         preset = self.state_machine.apply_genre_preset(key)
+        self.state_machine.config.beat_sync_enabled = False
+        self.state_machine.config.energy_adaptive_tempo = False
         self.slider_min_hold.blockSignals(True)
         self.slider_max_hold.blockSignals(True)
         self.slider_trans_rate.blockSignals(True)
@@ -1689,7 +1353,6 @@ class OBSDirectorWindow(QMainWindow):
         self.slider_min_hold.blockSignals(False)
         self.slider_max_hold.blockSignals(False)
         self.slider_trans_rate.blockSignals(False)
-        self.chk_beat_sync.setChecked(bool(preset["beat_sync_enabled"]))
 
         idx = self.cmb_trans_style.findData(preset["transition_mode"])
         if idx >= 0:
@@ -1712,16 +1375,6 @@ class OBSDirectorWindow(QMainWindow):
         def _upd() -> None:
             self.state_machine.config.min_hold_sec = min_sec
             self.state_machine.config.max_hold_sec = max_sec
-
-        self.worker.post_command(_upd)
-
-    def _on_director_flags_changed(self) -> None:
-        bs = self.chk_beat_sync.isChecked()
-        en = self.chk_energy_tempo.isChecked()
-
-        def _upd() -> None:
-            self.state_machine.config.beat_sync_enabled = bs
-            self.state_machine.config.energy_adaptive_tempo = en
 
         self.worker.post_command(_upd)
 
@@ -1763,11 +1416,6 @@ class OBSDirectorWindow(QMainWindow):
     def _on_toggle_atem_ftb(self) -> None:
         self.worker.post_command(lambda: self.atem.toggle_fade_to_black(self.state_machine.config.transition_duration_sec))
         self._append_log(f"🌑 Fade-to-Black (FTB): {'암전 작동' if not self.atem.ftb_active else '암전 해제'}")
-
-    def _on_toggle_atem_afv(self) -> None:
-        enabled = self.btn_atem_afv.isChecked()
-        self.btn_atem_afv.setText("🔊 ATEM AFV [ON — 카메라별 오디오 연동]" if enabled else "🔊 ATEM AFV [OFF — 밴드공연 마스터 고정 권장]")
-        self.worker.post_command(lambda: self.atem.set_afv_enabled(enabled))
 
     def _on_cam_role_changed(self, cid: int) -> None:
         role = str(self.cam_role_combos[cid].currentData() or "WIDE")
@@ -1914,39 +1562,80 @@ class OBSDirectorWindow(QMainWindow):
         cmb.insertItem(0, f"🎬 {Path(fpath).name}", ("custom_mp4", fpath))
         cmb.setCurrentIndex(0)
         cmb.blockSignals(False)
-        def _bind_video_and_audio() -> None:
-            self.ingestor.bind_camera_slot(cid, "video_file", file_path=fpath)
-            has_aud = self.audio_ingestor.load_slot_audio(cid, fpath)
-            QTimer.singleShot(0, self._refresh_slot_audio_badges)
-            if has_aud:
-                self.worker.log_event.emit(f"🎵 [CAM {cid}] 영상 오디오 트랙 자동 로드 완료 ({Path(fpath).name})")
-
-        self.worker.post_command(_bind_video_and_audio)
+        self.worker.post_command(lambda: self.ingestor.bind_camera_slot(cid, "video_file", file_path=fpath))
         self._append_log(f"📂 [CAM {cid}] 파일 지정: {Path(fpath).name}")
 
     def _populate_atem_capture_combo(self) -> None:
+        prev_data = self.cmb_atem_capture.currentData() if self.cmb_atem_capture.count() > 0 else None
         self.cmb_atem_capture.blockSignals(True)
         self.cmb_atem_capture.clear()
         self.cmb_atem_capture.addItem("🖥️ ATEM HDMI 캡처보드 자동 감지", None)
+
+        role_priority = {
+            "HDMI_MULTIVIEW_CAPTURE": 0,
+            "USB_CAMERA": 1,
+            "ATEM_USB_PROGRAM": 2,
+            "OBS_VIRTUAL_CAM": 3,
+        }
+        role_icon = {
+            "HDMI_MULTIVIEW_CAPTURE": "✅",
+            "USB_CAMERA": "📹",
+            "ATEM_USB_PROGRAM": "⚠️",
+            "OBS_VIRTUAL_CAM": "🔄",
+        }
+        sorted_devs = sorted(
+            self.discovered_devices,
+            key=lambda d: (role_priority.get(d.device_role, 9), d.index),
+        )
+
         best_idx = 0
-        for i, dev in enumerate(self.discovered_devices, start=1):
-            tag = "✅" if dev.device_role == "HDMI_MULTIVIEW_CAPTURE" else "🎥"
-            self.cmb_atem_capture.addItem(f"{tag} #{dev.index} {dev.friendly_name}", (dev.index, dev.friendly_name))
-            if dev.device_role == "HDMI_MULTIVIEW_CAPTURE" and best_idx == 0:
+        restored_idx = -1
+        for i, dev in enumerate(sorted_devs, start=1):
+            tag = role_icon.get(dev.device_role, "🎥")
+            busy = "" if dev.is_available else " [점유중]"
+            item_data = (dev.index, dev.friendly_name)
+            self.cmb_atem_capture.addItem(f"{tag} #{dev.index} {dev.friendly_name}{busy}", item_data)
+            if prev_data is not None and item_data == prev_data:
+                restored_idx = i
+            if dev.device_role == "HDMI_MULTIVIEW_CAPTURE" and dev.is_available and best_idx == 0:
                 best_idx = i
-        if best_idx > 0:
+
+        if restored_idx >= 0:
+            self.cmb_atem_capture.setCurrentIndex(restored_idx)
+        elif best_idx > 0:
             self.cmb_atem_capture.setCurrentIndex(best_idx)
         self.cmb_atem_capture.blockSignals(False)
 
+    def _refresh_video_devices(self) -> None:
+        """Re-scans Windows DirectShow/WMI video devices (e.g. after plugging in a USB HDMI capture card)."""
+        self.discovered_devices = WindowsDeviceManager.discover_all_video_devices(max_probe=8)
+        self._populate_atem_capture_combo()
+        for cid in range(1, 5):
+            if cid in self.cam_source_combos:
+                cur_data = self.cam_source_combos[cid].currentData()
+                self._populate_slot_combo(self.cam_source_combos[cid], cid)
+                if cur_data is not None:
+                    idx = self.cam_source_combos[cid].findData(cur_data)
+                    if idx >= 0:
+                        self.cam_source_combos[cid].blockSignals(True)
+                        self.cam_source_combos[cid].setCurrentIndex(idx)
+                        self.cam_source_combos[cid].blockSignals(False)
+        hw_cnt = sum(1 for d in self.discovered_devices if d.device_role != "OBS_VIRTUAL_CAM")
+        hdmi_cnt = sum(1 for d in self.discovered_devices if d.device_role == "HDMI_MULTIVIEW_CAPTURE")
+        self._append_log(
+            f"🔄 비디오 장치 재스캔 완료: 총 {len(self.discovered_devices)}개 감지 "
+            f"(물리 장치 {hw_cnt}개 / HDMI 캡처보드 {hdmi_cnt}개)"
+        )
+
     def _load_real_concert_mp4_preset(self) -> None:
         prepare_real_concert_4cam_mp4s("data/real_concert")
-        self.worker.post_command(lambda: (self.ingestor.set_mode("real_concert_mp4"), self._auto_load_mp4_audio_for_current_mode()))
+        self.worker.post_command(lambda: self.ingestor.set_mode("real_concert_mp4"))
         for cid in range(1, 5):
             cmb = self.cam_source_combos[cid]
             cmb.blockSignals(True)
             cmb.setCurrentIndex(0 if cid in self.active_channels else cmb.count() - 1)
             cmb.blockSignals(False)
-        self._append_log("🎸 실제 공연 1분 멀티캠 MP4 + 실음원 트랙을 일괄 배치했습니다.")
+        self._append_log("🎸 실제 공연 1분 멀티캠 MP4 4채널을 일괄 배치했습니다.")
 
     def _load_atem_multiview_preset(self) -> None:
         """
@@ -1959,12 +1648,13 @@ class OBSDirectorWindow(QMainWindow):
             if sel is not None:
                 dev_idx, dev_name = int(sel[0]), str(sel[1])
             else:
-                devs = WindowsDeviceManager.discover_all_video_devices(max_probe=6)
+                devs = WindowsDeviceManager.discover_all_video_devices(max_probe=8)
                 self.discovered_devices = devs
-                # Prefer HDMI capture cards, excluding ATEM USB-C single-Program webcam & vMix virtual cam
-                hdmi = next((d for d in devs if d.device_role == "HDMI_MULTIVIEW_CAPTURE"), None)
+                QTimer.singleShot(0, self._populate_atem_capture_combo)
+                # Auto-detect ONLY genuine HDMI capture boards (never hijack laptop Web Camera or vMix/OBS virtual cam!)
+                hdmi = next((d for d in devs if d.device_role == "HDMI_MULTIVIEW_CAPTURE" and d.is_available), None)
                 if hdmi is None:
-                    hdmi = next((d for d in devs if d.device_role not in ("ATEM_USB_PROGRAM", "OBS_VIRTUAL_CAM")), None)
+                    hdmi = next((d for d in devs if d.device_role == "HDMI_MULTIVIEW_CAPTURE"), None)
                 if hdmi is not None:
                     dev_idx, dev_name = hdmi.index, hdmi.friendly_name
                 else:
@@ -1983,8 +1673,8 @@ class OBSDirectorWindow(QMainWindow):
             else:
                 self.ingestor.set_mode("multiview_crop")
                 self.worker.log_event.emit(
-                    "ℹ️ 연결된 외부 HDMI 캡처보드가 감지되지 않아 ATEM 멀티뷰 파일/대기 모드로 설정했습니다. "
-                    "캡처보드를 연결한 뒤 [🔬 진단] 또는 [🖥️ ATEM 캡처 적용]을 다시 누르세요."
+                    "⚠️ 외부 HDMI 캡처보드가 감지되지 않았습니다(내장 웹캠/가상카메라는 자동 선택에서 제외됨). "
+                    "USB HDMI 캡처보드를 연결한 뒤 옆의 [🔄] 새로고침을 누르거나, 드롭다운에서 장치를 직접 선택하세요."
                 )
 
         self.worker.post_command(_apply_atem_mv)
@@ -2012,6 +1702,22 @@ class OBSDirectorWindow(QMainWindow):
             self._render_standby_screens()
         self._append_log(f"📹 활성 카메라 대수 변경: {len(active_cams)}대 ({active_cams})")
 
+    def _sync_platform_combo_ui(self, platform_code: str) -> None:
+        idx = self.cmb_platform.findData(platform_code)
+        if idx >= 0:
+            self.cmb_platform.blockSignals(True)
+            self.cmb_platform.setCurrentIndex(idx)
+            self.cmb_platform.blockSignals(False)
+
+    def _on_toggle_vmix_master_clock(self) -> None:
+        use_master = self.chk_vmix_master_clk.isChecked()
+        self.worker.post_command(lambda: setattr(self.switcher_hub.vmix, "use_cam1_master_clock", use_master))
+        self._append_log(
+            "🔗 [vMix 1번시계통합 켜짐] vMix에서 1번 영상 타임라인을 움직이면 4개 채널이 함께 동기 이동합니다."
+            if use_master
+            else "🔓 [vMix 개별시계 모드] 1~4번 각 영상의 개별 재생 위치를 독립 추적합니다."
+        )
+
     def _on_platform_changed(self) -> None:
         plat = str(self.cmb_platform.currentData() or "ATEM")
         self.worker.post_command(lambda: self.switcher_hub.set_platform(plat))
@@ -2023,6 +1729,9 @@ class OBSDirectorWindow(QMainWindow):
 
         def _conn() -> None:
             ok = self.atem.connect_hardware(ip)
+            if ok:
+                self.switcher_hub.set_platform("ATEM")
+                QTimer.singleShot(0, lambda: self._sync_platform_combo_ui("ATEM"))
             txt = f"● ATEM LIVE ({ip})" if ok else f"● ATEM Mock ({ip})"
             QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(txt))
             self.worker.log_event.emit(
@@ -2086,6 +1795,21 @@ class OBSDirectorWindow(QMainWindow):
         self.worker.post_command(_do)
 
     def _connect_vmix(self) -> None:
+        if self.switcher_hub.vmix.connected:
+            def _disc() -> None:
+                self.switcher_hub.vmix.disconnect()
+                if self.switcher_hub.active_platform == "VMIX":
+                    self.switcher_hub.set_platform("ATEM")
+                    QTimer.singleShot(0, lambda: self._sync_platform_combo_ui("ATEM"))
+                    ip = self.txt_ip.text().strip()
+                    pill = f"● ATEM LIVE ({ip})" if self.atem.mode == "pyatemmax" else f"● ATEM Mock ({ip})"
+                    QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(pill))
+                QTimer.singleShot(0, lambda: self.btn_vmix_conn.setText("vMix 연결"))
+                self.worker.log_event.emit("🔌 vMix 연결을 해제했습니다 (이제 vMix 인풋을 건드리지 않습니다).")
+
+            self.worker.post_command(_disc)
+            return
+
         raw = self.txt_vmix.text().strip()
         host, port = (raw.split(":") + ["8088"])[:2]
 
@@ -2093,7 +1817,9 @@ class OBSDirectorWindow(QMainWindow):
             ok = self.switcher_hub.vmix.connect(host, int(port))
             if ok:
                 self.switcher_hub.set_platform("VMIX")
+                QTimer.singleShot(0, lambda: self._sync_platform_combo_ui("VMIX"))
                 QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(f"● vMix LIVE ({host}:{port})"))
+                QTimer.singleShot(0, lambda: self.btn_vmix_conn.setText("vMix 해제"))
                 QTimer.singleShot(0, self._refresh_vmix_map_combos)
             self.worker.log_event.emit(f"📺 {self.switcher_hub.vmix.last_command}")
 
@@ -2119,6 +1845,7 @@ class OBSDirectorWindow(QMainWindow):
                 return
 
             self.switcher_hub.set_platform("VMIX")
+            QTimer.singleShot(0, lambda: self._sync_platform_combo_ui("VMIX"))
             mapped = self.switcher_hub.vmix.auto_map_four_video_inputs()
             mapped_summary = ", ".join(f"CAM{c}=#{inp.number}({inp.title[:14]})" for c, inp in mapped.items())
             self.worker.log_event.emit(f"⚡ [vMix 4소스 자동 매핑 완료] {mapped_summary}")
@@ -2152,6 +1879,7 @@ class OBSDirectorWindow(QMainWindow):
                 )
                 QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(f"● vMix LIVE ({host}:{port})"))
 
+            QTimer.singleShot(0, lambda: self.btn_vmix_conn.setText("vMix 해제"))
             QTimer.singleShot(0, self._refresh_vmix_map_combos)
 
         self.worker.post_command(_do_import)
@@ -2179,7 +1907,6 @@ class OBSDirectorWindow(QMainWindow):
         def _bind_all() -> None:
             for idx, entry in enumerate(chosen, start=1):
                 self.ingestor.bind_camera_slot(idx, "video_file", file_path=entry["file_path"])
-                self.audio_ingestor.load_slot_audio(idx, entry["file_path"])
                 loaded_cids.append(idx)
                 try:
                     vmix_num_map[idx] = int(entry["input_number"])
@@ -2191,8 +1918,6 @@ class OBSDirectorWindow(QMainWindow):
             self.worker.active_channels = list(loaded_cids)
             self.worker.reset_wall_clock()
             self.ingestor.seek_frame(0)
-            QTimer.singleShot(0, self._refresh_slot_audio_badges)
-            QTimer.singleShot(0, lambda: self.lbl_audio_status.setText("✅ .vmix 프리셋 4개 영상 오디오 트랙 로드 완료"))
 
         self.worker.post_command(_bind_all)
         for idx, entry in enumerate(chosen, start=1):
@@ -2207,6 +1932,21 @@ class OBSDirectorWindow(QMainWindow):
         )
 
     def _connect_obs(self) -> None:
+        if self.switcher_hub.obs.connected:
+            def _disc() -> None:
+                self.switcher_hub.obs.disconnect()
+                if self.switcher_hub.active_platform in ("OBS", "ATEM_OBS"):
+                    self.switcher_hub.set_platform("ATEM")
+                    QTimer.singleShot(0, lambda: self._sync_platform_combo_ui("ATEM"))
+                    ip = self.txt_ip.text().strip()
+                    pill = f"● ATEM LIVE ({ip})" if self.atem.mode == "pyatemmax" else f"● ATEM Mock ({ip})"
+                    QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(pill))
+                QTimer.singleShot(0, lambda: self.btn_obs_conn.setText("OBS 연결"))
+                self.worker.log_event.emit("🔌 OBS 연결을 해제했습니다.")
+
+            self.worker.post_command(_disc)
+            return
+
         raw = self.txt_obs.text().strip()
         host, port = (raw.split(":") + ["4455"])[:2]
         pw = self.txt_obs_pw.text()
@@ -2215,13 +1955,15 @@ class OBSDirectorWindow(QMainWindow):
             ok = self.switcher_hub.obs.connect(host, int(port), pw)
             if ok:
                 self.switcher_hub.set_platform("OBS")
+                QTimer.singleShot(0, lambda: self._sync_platform_combo_ui("OBS"))
                 QTimer.singleShot(0, lambda: self.lbl_switcher_pill.setText(f"● OBS LIVE ({host}:{port})"))
+                QTimer.singleShot(0, lambda: self.btn_obs_conn.setText("OBS 해제"))
             self.worker.log_event.emit(f"🎥 {self.switcher_hub.obs.last_command}")
 
         self.worker.post_command(_conn)
 
     def _run_friendly_benchmark(self) -> None:
-        self.tabs.setCurrentIndex(3)
+        self.tabs.setCurrentIndex(2)
         self._append_log("\n[🎯 동일 공연 장면(2대·3대·4대) AI 카메라 선택 벤치마크]")
         QApplication.processEvents()
         for label, chans in [("2대(1·2번)", [1, 2]), ("3대(1~3번)", [1, 2, 3]), ("4대(1~4번)", [1, 2, 3, 4])]:
@@ -2246,7 +1988,6 @@ class OBSDirectorWindow(QMainWindow):
             return
         self._last_packet = pkt
         dec = pkt.decision
-        af = pkt.audio_features
 
         if dec.switched and pkt.prev_program_cam != dec.program_cam:
             self.trans_from_cam = pkt.prev_program_cam
@@ -2257,45 +1998,10 @@ class OBSDirectorWindow(QMainWindow):
         target_ftb = 1.0 if pkt.atem_ftb else 0.0
         self.ftb_visual_alpha += (target_ftb - self.ftb_visual_alpha) * 0.18
 
-        # Top telemetry pills
-        beat_dot = "●" if (af.is_beat_peak or af.is_beat_anticipated) else "○"
-        bpm_txt = f"🥁 {af.bpm:.0f} BPM {beat_dot}" if af.bpm > 30 else "🥁 -- BPM"
-        self.lbl_bpm_pill.setText(bpm_txt)
-        if af.is_beat_peak or af.is_beat_anticipated:
-            self.lbl_bpm_pill.setStyleSheet(
-                "background-color: #9a3412; border: 1px solid #fb923c; border-radius: 4px; padding: 3px 6px; color: #ffffff; font-weight: bold;"
-            )
-        else:
-            self.lbl_bpm_pill.setStyleSheet(
-                "background-color: #141821; border: 1px solid #334155; border-radius: 4px; padding: 3px 6px; color: #cbd5e1; font-weight: bold;"
-            )
-
-        sec_colors = {
-            "QUIET": ("#1e293b", "#94a3b8", "SECTION: QUIET"),
-            "GROOVE": ("#1e3a5f", "#60a5fa", "SECTION: GROOVE"),
-            "CLIMAX": ("#7f1d1d", "#fca5a5", "🔥 CLIMAX"),
-            "SOLO": ("#7c2d12", "#fdba74", "🎸 SOLO BOOST"),
-        }
-        bg_c, fg_c, sec_lbl = sec_colors.get(af.song_section, sec_colors["GROOVE"])
-        self.lbl_section_pill.setText(sec_lbl)
-        self.lbl_section_pill.setStyleSheet(
-            f"background-color: {bg_c}; border: 1px solid {fg_c}; border-radius: 4px; padding: 3px 6px; color: {fg_c}; font-weight: bold;"
-        )
-
         dry_tag = " [DRY-RUN]" if pkt.atem_dry_run else ""
+        pause_tag = " [⏸ vMix 정지 대기]" if dec.state == "VMIX_PAUSED_HOLD" else ""
         self.lbl_master_status.setText(
-            f"🟢 ON AIR ({pkt.elapsed_ms:.1f}ms){dry_tag} | CAM {dec.program_cam} 송출 ({pkt.atem_style}) | 오디오: {af.source_mode}"
-        )
-
-        # Update Stereo Master VU Meter
-        self.vu_meter.update_levels(
-            left_db=af.left_dbfs,
-            right_db=af.right_dbfs,
-            peak_l_db=af.peak_l_dbfs,
-            peak_r_db=af.peak_r_dbfs,
-            is_clipping=af.is_clipping,
-            bands=af.band_energies,
-            source_tag=af.source_mode.upper(),
+            f"🟢 ON AIR ({pkt.elapsed_ms:.1f}ms){dry_tag}{pause_tag} | CAM {dec.program_cam} 송출 ({pkt.atem_style}) | 순수 비전 AI"
         )
 
         # Update 4 Multiview Camera Cards
@@ -2309,7 +2015,7 @@ class OBSDirectorWindow(QMainWindow):
                 m,
                 is_program=(cid == dec.program_cam),
                 is_preview=(cid == dec.preview_cam),
-                solo_active=(af.solo_cam_id == cid),
+                solo_active=False,
                 show_overlay=self.show_mv_hud,
                 is_locked=is_locked,
                 is_excluded=is_excl,
@@ -2317,10 +2023,10 @@ class OBSDirectorWindow(QMainWindow):
             hud_frames[cid] = hud
             self.cam_img_labels[cid].setPixmap(bgr_to_qpixmap(hud, CAM_UI_W, CAM_UI_H))
 
-            pb_f, pb_m, pb_a = self.cam_mini_bars[cid]
+            pb_f, pb_m, pb_s = self.cam_mini_bars[cid]
             pb_f.setValue(int(round(m.framing_score * 100)))
             pb_m.setValue(int(round(m.motion_score * 100)))
-            pb_a.setValue(int(round(m.audio_bonus * 100)))
+            pb_s.setValue(int(round(m.sharpness_score * 100)))
 
             if not m.enabled or not m.has_signal:
                 self.cam_badge_labels[cid].setText("🔌 꺼짐")
@@ -2425,13 +2131,13 @@ class OBSDirectorWindow(QMainWindow):
         eff_max = max(1.0, dec.effective_max_hold)
         self.bar_hold.setValue(min(100, int((dec.current_shot_duration / eff_max) * 100)))
         self.lbl_hold_friendly.setText(
-            f"⏱️ {dec.current_shot_duration:.1f}s (최소 {dec.effective_min_hold:.1f}s ~ 최대 {eff_max:.1f}s | {dec.song_section})"
+            f"⏱️ {dec.current_shot_duration:.1f}s (최소 {dec.effective_min_hold:.1f}s ~ 최대 {eff_max:.1f}s)"
         )
         self._update_me_bus_buttons(dec.program_cam, dec.preview_cam)
 
         if dec.switched:
             self._append_log(
-                f"🎬 [{pkt.timestamp:05.1f}s | {af.bpm:.0f}BPM | {dec.song_section}] "
+                f"🎬 [{pkt.timestamp:05.1f}s] "
                 f"CAM {pkt.prev_program_cam} ➔ CAM {dec.program_cam} ({dec.recommended_transition}) — {dec.switch_reason}"
             )
 

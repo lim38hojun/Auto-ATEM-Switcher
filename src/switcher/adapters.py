@@ -95,6 +95,8 @@ class VMixHTTPAdapter:
         self.last_cam_durations_ms: Dict[int, float] = {}
         self.last_cam_states: Dict[int, str] = {}
         self._last_poll_wall_time: float = 0.0
+        # Optional: when True, all 4 cameras follow Cam 1's vMix timeline position (single-slider scrubbing!)
+        self.use_cam1_master_clock: bool = False
 
         # Change-only HTTP dispatch caches (eliminates 30Hz PreviewInput flooding!)
         self._last_sent_preview_input: Optional[int] = None
@@ -189,6 +191,16 @@ class VMixHTTPAdapter:
         self.last_command = f"vMix unreachable @ {self.host}:{self.port}"
         return False
 
+    def disconnect(self) -> None:
+        """Cleanly disconnects vMix control and clears cached playback/tally state."""
+        self.connected = False
+        self._last_sent_preview_input = None
+        self._last_sent_program_input = None
+        self.last_cam_positions_ms.clear()
+        self.last_cam_durations_ms.clear()
+        self.last_cam_states.clear()
+        self.last_command = "vMix Disconnected"
+
     def poll_state(self) -> Optional[Dict]:
         """
         Polls vMix `/api/` XML once, updating `discovered_inputs`, per-camera live playback
@@ -255,6 +267,10 @@ class VMixHTTPAdapter:
                 out[cid] = pos
             else:
                 out[cid] = base_ms
+        if self.use_cam1_master_clock and 1 in out:
+            master_ms = out[1]
+            for cid in (1, 2, 3, 4):
+                out[cid] = master_ms
         return out
 
     def fetch_inputs(self) -> List[VMixInputInfo]:
@@ -442,6 +458,19 @@ class OBSWebSocketAdapter:
             self.last_command = f"OBS WebSocket 연결 실패 ({exc.__class__.__name__})"
             return False
 
+    def disconnect(self) -> None:
+        """Cleanly disconnects OBS WebSocket client."""
+        if self._client is not None:
+            try:
+                if hasattr(self._client, "disconnect"):
+                    self._client.disconnect()
+            except Exception:
+                pass
+        self._client = None
+        self.connected = False
+        self._last_sent_preview_scene = None
+        self.last_command = "OBS Disconnected"
+
     def sync_bus(
         self,
         program_cam: int,
@@ -535,9 +564,9 @@ class UnifiedSwitcherHub:
         style = status.last_executed_style
         dur = status.transition_duration_sec
 
-        if self.active_platform == "VMIX" or self.vmix.connected:
+        if self.active_platform == "VMIX":
             self.vmix.sync_bus(program_cam, preview_cam, switched=switched, style=style, duration_sec=dur, dry_run=self.dry_run)
-        if self.active_platform in ("OBS", "ATEM_OBS") or self.obs.connected:
+        if self.active_platform in ("OBS", "ATEM_OBS"):
             self.obs.sync_bus(program_cam, preview_cam, switched=switched, style=style, duration_sec=dur, dry_run=self.dry_run)
 
         return status
@@ -554,13 +583,13 @@ class UnifiedSwitcherHub:
         return None
 
     def get_external_cam_positions_ms(self) -> Optional[Dict[int, float]]:
-        """Returns smoothly interpolated per-camera playback timestamps (ms) from vMix when connected."""
-        if self.vmix.connected and self.vmix.last_cam_positions_ms:
+        """Returns smoothly interpolated per-camera playback timestamps (ms) from vMix when active & connected."""
+        if self.active_platform == "VMIX" and self.vmix.connected and self.vmix.last_cam_positions_ms:
             return self.vmix.get_interpolated_cam_positions_ms()
         return None
 
     def is_external_playback_paused(self) -> bool:
         """Returns True when vMix is active/connected and all mapped video files are paused."""
-        if (self.active_platform == "VMIX" or self.vmix.connected) and self.vmix.is_all_mapped_videos_paused():
+        if self.active_platform == "VMIX" and self.vmix.connected and self.vmix.is_all_mapped_videos_paused():
             return True
         return False

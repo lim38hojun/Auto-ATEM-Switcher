@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -62,10 +63,17 @@ class WindowsDeviceManager:
         ff = shutil.which("ffmpeg")
         if ff:
             return ff
-        candidates = list(
-            Path(r"C:\Users\ddosu\AppData\Local\Microsoft\WinGet\Packages").glob("**/ffmpeg.exe")
-        )
-        return str(candidates[0]) if candidates else None
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "ffmpeg.exe"
+            if bundled.exists():
+                return str(bundled)
+        winget_dir = Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Packages"
+        if winget_dir.exists():
+            candidates = list(winget_dir.glob("**/ffmpeg.exe"))
+            if candidates:
+                return str(candidates[0])
+        return None
 
     @classmethod
     def list_directshow_names_via_ffmpeg(cls) -> List[Dict[str, str]]:
@@ -107,11 +115,11 @@ class WindowsDeviceManager:
 
     @classmethod
     def list_wmi_camera_entities(cls) -> List[str]:
-        """Queries Windows WMI `Win32_PnPEntity` for connected Camera/Media PnP devices."""
+        """Queries Windows WMI `Win32_PnPEntity` for connected Camera/Image PnP devices (excludes audio-only Media)."""
         try:
             ps_cmd = (
                 "Get-CimInstance Win32_PnPEntity | "
-                "Where-Object { $_.PNPClass -in @('Camera','Image','Media') -and $_.Status -eq 'OK' } | "
+                "Where-Object { $_.PNPClass -in @('Camera','Image') -and $_.Status -eq 'OK' } | "
                 "Select-Object -ExpandProperty Name"
             )
             proc = subprocess.run(
@@ -130,34 +138,60 @@ class WindowsDeviceManager:
     @staticmethod
     def _classify_device_role(name: str) -> tuple[str, str]:
         lower = name.lower()
+        if any(k in lower for k in ("obs", "virtual", "vmix", "manycam", "snap camera")):
+            return (
+                "OBS_VIRTUAL_CAM",
+                "🔄 가상 카메라 (vMix / OBS 루프백용)",
+            )
+        if "decklink" in lower:
+            return (
+                "HDMI_MULTIVIEW_CAPTURE",
+                "✅ 내장/외장 HDMI·SDI 캡처보드 (AI 디렉터 분석용 최적 장비)",
+            )
         if "blackmagic" in lower or "atem" in lower:
             return (
                 "ATEM_USB_PROGRAM",
-                "⚠️ ATEM USB-C 웹캠 출력 (단일 Program 화면 — OBS 방송용 권장)",
+                "⚠️ ATEM USB-C 웹캠 출력 (단일 Program 화면 — OBS/vMix 방송용 권장)",
             )
-        if any(k in lower for k in ("capture", "cam link", "hdmi", "usb3.0 hd", "elgato", "avermedia", "magewell")):
+        if any(
+            k in lower
+            for k in (
+                "capture",
+                "cam link",
+                "camlink",
+                "hdmi",
+                "usb3.0 hd",
+                "usb3",
+                "usb video",
+                "ms2130",
+                "ms2109",
+                "macrosilicon",
+                "elgato",
+                "avermedia",
+                "magewell",
+                "live gamer",
+                "fhd",
+                "4k",
+            )
+        ):
             return (
                 "HDMI_MULTIVIEW_CAPTURE",
                 "✅ HDMI 멀티뷰/카메라 캡처보드 (AI 디렉터 분석용 최적 장비)",
             )
-        if "obs" in lower or "virtual" in lower:
-            return (
-                "OBS_VIRTUAL_CAM",
-                "🔄 OBS 가상 카메라 (OBS 화면 실시간 루프백 테스트용)",
-            )
         return ("USB_CAMERA", "📹 일반 USB 카메라 / 웹캠 (개별 카메라 슬롯에 직접 연결 가능)")
 
     @classmethod
-    def discover_all_video_devices(cls, max_probe: int = 5) -> List[VideoHardwareDevice]:
+    def discover_all_video_devices(cls, max_probe: int = 8) -> List[VideoHardwareDevice]:
         """
         Combines DirectShow filter enumeration, WMI hardware info, and OpenCV CAP_DSHOW probing
         into a structured list of `VideoHardwareDevice`.
         """
         dshow_list = cls.list_directshow_names_via_ffmpeg()
-        wmi_names = cls.list_wmi_camera_entities()
+        wmi_names = cls.list_wmi_camera_entities() if not dshow_list else []
 
         results: List[VideoHardwareDevice] = []
-        count_to_check = max(len(dshow_list), min(max_probe, 4))
+        count_to_check = len(dshow_list) if dshow_list else max(max_probe, len(wmi_names), 4)
+        consecutive_misses = 0
 
         for idx in range(count_to_check):
             dshow_info = dshow_list[idx] if idx < len(dshow_list) else None
@@ -167,21 +201,28 @@ class WindowsDeviceManager:
                 else (wmi_names[idx] if idx < len(wmi_names) else f"DirectShow Video Input #{idx}")
             )
             moniker = dshow_info["moniker"] if dshow_info else f"@device_pnp_index_{idx}"
+            role_code, role_kr = cls._classify_device_role(friendly)
 
-            cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-            is_avail = bool(cap.isOpened())
-            if is_avail:
-                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
-                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
-                fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-                res_str = f"{w}x{h}"
-                cap.release()
-            else:
-                res_str = "1920x1080 (Supported)" if dshow_info else "연결 신호 없음"
+            # Skip slow OpenCV probing on secondary virtual camera variants when already enumerated by DirectShow
+            if dshow_info is not None and role_code == "OBS_VIRTUAL_CAM":
+                is_avail = True
+                res_str = "1920x1080 (Virtual)"
                 fps = 30.0
+            else:
+                cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+                is_avail = bool(cap.isOpened())
+                if is_avail:
+                    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+                    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+                    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+                    res_str = f"{w}x{h}"
+                    cap.release()
+                else:
+                    res_str = "1920x1080 (점유 중/대기)" if dshow_info else "연결 신호 없음"
+                    fps = 30.0
 
             if is_avail or dshow_info is not None:
-                role_code, role_kr = cls._classify_device_role(friendly)
+                consecutive_misses = 0
                 results.append(
                     VideoHardwareDevice(
                         index=idx,
@@ -194,5 +235,9 @@ class WindowsDeviceManager:
                         is_available=is_avail,
                     )
                 )
+            elif not dshow_list:
+                consecutive_misses += 1
+                if idx >= 3 and consecutive_misses >= 2:
+                    break
 
         return results

@@ -53,3 +53,15 @@ def test_atem_signal_and_active_tally_loopback_verifier() -> None:
 def test_windows_device_manager_enumeration_runs_cleanly() -> None:
     devices = WindowsDeviceManager.discover_all_video_devices(max_probe=3)
     assert isinstance(devices, list)
+
+
+def test_device_role_classification_separates_hdmi_capture_atem_and_virtual_cams() -> None:
+    assert WindowsDeviceManager._classify_device_role("USB3.0 MS2130 Capture")[0] == "HDMI_MULTIVIEW_CAPTURE"
+    assert WindowsDeviceManager._classify_device_role("USB Video")[0] == "HDMI_MULTIVIEW_CAPTURE"
+    assert WindowsDeviceManager._classify_device_role("Cam Link 4K")[0] == "HDMI_MULTIVIEW_CAPTURE"
+    assert WindowsDeviceManager._classify_device_role("Blackmagic DeckLink Mini Recorder")[0] == "HDMI_MULTIVIEW_CAPTURE"
+    assert WindowsDeviceManager._classify_device_role("Blackmagic Design")[0] == "ATEM_USB_PROGRAM"
+    assert WindowsDeviceManager._classify_device_role("vMix Video")[0] == "OBS_VIRTUAL_CAM"
+    assert WindowsDeviceManager._classify_device_role("vMix Video External 2 YV12")[0] == "OBS_VIRTUAL_CAM"
+    assert WindowsDeviceManager._classify_device_role("OBS Virtual Camera")[0] == "OBS_VIRTUAL_CAM"
+    assert WindowsDeviceManager._classify_device_role("Web Camera")[0] == "USB_CAMERA"

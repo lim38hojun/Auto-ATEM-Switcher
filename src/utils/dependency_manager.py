@@ -18,12 +18,11 @@ from typing import Dict, List, Tuple
 
 REQUIRED_PACKAGES: List[Tuple[str, str, str]] = [
     ("PyATEMMax", "PyATEMMax", "실제 ATEM Mini Pro 하드웨어 스위처(랜선 UDP) 제어 통신 모듈"),
-    ("opencv-python", "cv2", "다중 카메라 실시간 영상 크롭 및 구도·블러·패닝 분석 엔진"),
-    ("numpy", "numpy", "고속 행렬, FFT 실시간 오디오 DSP 및 프레임 메모리 연산 라이브러리"),
+    ("opencv-python", "cv2", "다중 카메라 실시간 영상 크롭 및 구도·모션·블러·패닝 분석 엔진"),
+    ("numpy", "numpy", "고속 행렬 및 프레임 메모리 연산 라이브러리"),
     ("PyQt5", "PyQt5", "네이티브 윈도우 데스크톱 스튜디오 GUI 프레임워크"),
-    ("sounddevice", "sounddevice", "라이브 WASAPI/ASIO 멀티채널 및 HDMI 캡처보드 실시간 오디오 입력"),
+    ("requests", "requests", "vMix HTTP/XML API 스위칭 및 실시간 재생 위치 싱크 모듈"),
     ("obsws-python", "obsws_python", "OBS Studio WebSocket v5 씬 전환 및 스튜디오 모드 직접 연동"),
-    ("requests", "requests", "vMix HTTP/XML API 스위칭 및 탈리 동기화 모듈"),
     ("yt-dlp", "yt_dlp", "인터넷 실제 공연 멀티캠 테스트 영상 다운로더"),
 ]
 

@@ -21,7 +21,7 @@ from src.capture.ingestor import (
     crop_vmix_2x2_frame,
     parse_vmix_preset_video_paths,
 )
-from src.switcher.adapters import VMixHTTPAdapter
+from src.switcher.adapters import UnifiedSwitcherHub, VMixHTTPAdapter
 
 
 def _write_numbered_mp4(path: Path, fps: float, num_frames: int, size: tuple[int, int] = (320, 180)) -> None:
@@ -60,7 +60,66 @@ def test_wall_clock_native_fps_sync_eliminates_60fps_slowmo_and_20fps_fastforwar
     ing.read_next(wall_time_sec=0.53, external_positions_ms={1: 750.0, 2: 250.0})
     assert abs(ing._slot_file_cur_idx[1] - 45) <= 1
     assert abs(ing._slot_file_cur_idx[2] - 5) <= 1
+
+    # PLL negative-delta hold check:
+    # If vMix's next 4Hz XML poll lands 2 frames BEHIND our current index (delta = -2),
+    # ingestor MUST hold cached frame instead of firing heavy cap.set(CAP_PROP_POS_FRAMES)!
+    cur_c1 = ing._slot_file_cur_idx[1]
+    spy_cap = ing._slot_file_caps[1]
+    orig_set = spy_cap.set
+    set_calls = []
+
+    class _CapProxy:
+        def __init__(self, inner):
+            self._inner = inner
+        def set(self, prop, val):
+            set_calls.append((prop, val))
+            return self._inner.set(prop, val)
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    ing._slot_file_caps[1] = _CapProxy(spy_cap)  # type: ignore
+    # Slightly behind by 2 frames (~33ms at 60fps) -> should hold cached frame with ZERO cap.set calls!
+    behind_ms = max(0.0, (cur_c1 - 2) * (1000.0 / 60.0))
+    ing.read_next(wall_time_sec=0.56, external_positions_ms={1: behind_ms, 2: 250.0})
+    assert len(set_calls) == 0, f"Unexpected keyframe seek on small negative delta: {set_calls}"
+    assert ing._slot_file_cur_idx[1] == cur_c1
+
+    # Large backward scrub (e.g. user dragged vMix timeline back to 100ms, delta << -5) -> MUST seek immediately!
+    ing.read_next(wall_time_sec=0.59, external_positions_ms={1: 100.0, 2: 250.0})
+    assert len(set_calls) >= 1, "Expected backward timeline scrub to trigger cap.set seek!"
+    assert abs(ing._slot_file_cur_idx[1] - 6) <= 1
+    ing._slot_file_caps[1] = spy_cap
     ing.close()
+
+
+def test_vmix_cam1_master_clock_broadcasts_timeline_scrub_to_all_4_cams() -> None:
+    xml_data = """<vmix>
+      <inputs>
+        <input key="k1" number="1" type="Video" title="Cam1.mp4" state="Running" position="32000" duration="60000">Cam1.mp4</input>
+        <input key="k2" number="2" type="Video" title="Cam2.mp4" state="Running" position="10000" duration="60000">Cam2.mp4</input>
+        <input key="k3" number="3" type="Video" title="Cam3.mp4" state="Running" position="10000" duration="60000">Cam3.mp4</input>
+        <input key="k4" number="4" type="Video" title="Cam4.mp4" state="Running" position="10000" duration="60000">Cam4.mp4</input>
+      </inputs>
+      <active>1</active>
+      <preview>2</preview>
+    </vmix>"""
+
+    adapter = VMixHTTPAdapter()
+    mock_sess = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.text = xml_data
+    mock_sess.get.return_value = mock_resp
+    adapter._session = mock_sess
+
+    assert adapter.connect("127.0.0.1", 8088) is True
+    adapter.use_cam1_master_clock = True
+    base_wall = adapter._last_poll_wall_time
+    pos = adapter.get_interpolated_cam_positions_ms(now_wall=base_wall + 0.100)
+    # All 4 cameras MUST follow Cam 1's 32100ms master clock!
+    for cid in (1, 2, 3, 4):
+        assert abs(pos[cid] - 32100.0) < 1.0, f"Cam {cid} did not follow Cam 1 master clock: {pos[cid]}"
 
 
 def test_vmix_adapter_change_only_preview_no_http_flood_and_xml_automap() -> None:
@@ -145,3 +204,30 @@ def test_vmix_2x2_quad_crop_and_preset_xml_parser(tmp_path: Path) -> None:
     assert parsed[0]["file_path"] == str(v1)
     assert parsed[0]["exists"] == "1"
     assert parsed[1]["file_path"] == str(v2)
+
+
+def test_atem_platform_does_not_leak_switch_commands_to_connected_vmix() -> None:
+    hub = UnifiedSwitcherHub()
+    mock_sess = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.text = "<vmix><inputs></inputs><active>1</active><preview>2</preview></vmix>"
+    mock_sess.get.return_value = mock_resp
+    hub.vmix._session = mock_sess
+
+    assert hub.vmix.connect("127.0.0.1", 8088) is True
+    mock_sess.get.reset_mock()
+
+    # In ATEM mode, switching MUST NOT send any HTTP calls to vMix even though vMix is still connected!
+    hub.set_platform("ATEM")
+    hub.sync_bus(program_cam=2, preview_cam=1, switched=True, reason="Manual CUT", effective_style="CUT")
+    assert mock_sess.get.call_count == 0, "ATEM mode leaked switch command to vMix!"
+
+    # In VMIX mode, switching SHOULD send HTTP calls to vMix
+    hub.set_platform("VMIX")
+    hub.sync_bus(program_cam=1, preview_cam=2, switched=True, reason="Manual CUT", effective_style="CUT")
+    assert mock_sess.get.call_count >= 1
+
+    # Disconnect cleanly resets connected flag
+    hub.vmix.disconnect()
+    assert hub.vmix.connected is False

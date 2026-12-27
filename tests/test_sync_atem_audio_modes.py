@@ -146,7 +146,7 @@ def test_three_mode_audio_routing_follow_lock_and_live_mic() -> None:
     ing.close()
 
 
-def test_intuitive_3mode_audio_ui_and_atem_capture_selector_smoke() -> None:
+def test_pure_vision_ui_vmix_master_clock_and_atem_capture_selector_smoke() -> None:
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt5.QtWidgets import QApplication
@@ -155,24 +155,22 @@ def test_intuitive_3mode_audio_ui_and_atem_capture_selector_smoke() -> None:
     app = QApplication.instance() or QApplication([])
     win = OBSDirectorWindow()
 
-    # Verify 3-mode audio UI & stacked widget switching
-    assert win.aud_mode_stack.count() == 3
+    # Verify Pure-Vision 3-tab UI (no audio tab/VU meter), vMix master clock toggle, platform sync, & ATEM capture selector
+    assert win.tabs.count() == 3
+    assert not hasattr(win, "aud_mode_stack")
+    assert win.worker.audio_ingestor is None
     assert win.cmb_atem_capture is not None
+    assert win.chk_vmix_master_clk.isChecked() is True
 
-    win.btn_aud_mode_follow.click()
-    assert win.aud_mode_stack.currentIndex() == 0
-    assert win.audio_ingestor.audio_routing_mode == "per_video_follow"
+    # Platform dropdown auto-sync helper
+    win._sync_platform_combo_ui("VMIX")
+    assert win.cmb_platform.currentData() == "VMIX"
+    win._sync_platform_combo_ui("ATEM")
+    assert win.cmb_platform.currentData() == "ATEM"
 
-    win.btn_aud_mode_lock.click()
-    assert win.aud_mode_stack.currentIndex() == 1
-    assert win.audio_ingestor.audio_routing_mode == "single_video_lock"
-
-    win.aud_lock_cam_btns[3].click()
-    assert win.audio_ingestor.locked_audio_cam == 3
-
-    win.btn_aud_mode_mic.click()
-    assert win.aud_mode_stack.currentIndex() == 2
-    assert win.audio_ingestor.audio_routing_mode == "live_mic"
+    # Toggle vMix Cam-1 Master Clock option
+    win.chk_vmix_master_clk.setChecked(False)
+    assert win.chk_vmix_master_clk.isChecked() is False
 
     win.close()
     assert app is not None
